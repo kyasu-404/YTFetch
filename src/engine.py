@@ -12,8 +12,10 @@ import shutil
 import struct
 import subprocess as sp
 import tempfile
+import time
 import unicodedata
 import uuid
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -159,7 +161,7 @@ def command(args, timeout=180):
     return proc.stdout
 
 
-def yt(params, url):
+def yt(params, url, timeout=600):
     return command(
         [
             "yt-dlp",
@@ -186,7 +188,7 @@ def yt(params, url):
             *params,
             url,
         ],
-        timeout=600,
+        timeout=timeout,
     )
 
 
@@ -230,27 +232,45 @@ def choose(formats):
     return max(choices, key=lambda z: z[0])[1]
 
 
-def fetch(vid, cache, status):
+def read_metadata(vid, timeout=600):
+    meta = json.loads(
+        yt(
+            [
+                "--simulate",
+                "--skip-download",
+                "--dump-single-json",
+                "--no-write-thumbnail",
+            ],
+            "https://www.youtube.com/watch?v=" + vid,
+            timeout=timeout,
+        )
+    )
+    need(
+        meta.get("id") == vid
+        and not meta.get("is_live")
+        and meta.get("live_status") not in ("is_live", "is_upcoming"),
+        "Для добавления нужен завершённый ролик с этим ID.",
+    )
+    return meta
+
+
+def preview(vid):
+    with runtime.server(lambda _: None):
+        return time.monotonic(), read_metadata(vid, timeout=45)
+
+
+def fetch(vid, cache, status, snapshot=None):
     url = "https://www.youtube.com/watch?v=" + vid
     with runtime.server(status):
         status("Проверяю доступные аудиопотоки…")
-        meta = json.loads(
-            yt(
-                [
-                    "--simulate",
-                    "--skip-download",
-                    "--dump-single-json",
-                    "--no-write-thumbnail",
-                ],
-                url,
-            )
-        )
-        need(
-            meta.get("id") == vid
-            and not meta.get("is_live")
-            and meta.get("live_status") not in ("is_live", "is_upcoming"),
-            "Для добавления нужен завершённый ролик с этим ID.",
-        )
+        if (
+            snapshot
+            and snapshot[1].get("id") == vid
+            and time.monotonic() - snapshot[0] < 300
+        ):
+            meta = snapshot[1]
+        else:
+            meta = read_metadata(vid)
         fmt = choose(meta.get("formats", []))
         ext = fmt["ext"]
         code = fmt["format_id"]
@@ -440,7 +460,72 @@ def mpkey(k):
     return KEYS.get(k, "----:com.apple.iTunes:" + k)
 
 
-def make_tags(meta, title, artist):
+EXTRA_FIELDS = {
+    "ALBUM": "Альбом",
+    "ALBUMARTIST": "Исполнитель альбома",
+    "GENRE": "Жанр",
+    "COMPOSER": "Композитор",
+    "TRACKNUMBER": "Номер трека",
+    "DISCNUMBER": "Номер диска",
+    "DATE": "Год",
+    "YOUTUBE_UPLOAD_DATE": "Загрузка (ГГГГММДД)",
+    "ORIGINAL_TITLE": "Исходное название",
+    "COMMENT": "Комментарий",
+}
+
+
+def suggested_tags(meta):
+    def text(*keys):
+        for key in keys:
+            value = meta.get(key)
+            if isinstance(value, list):
+                value = ", ".join(
+                    x.strip() for x in value if isinstance(x, str) and x.strip()
+                )
+            if isinstance(value, str) and value.strip():
+                return " ".join(value.strip().splitlines())
+        return ""
+
+    return make_tags(
+        meta,
+        text("track", "title"),
+        text("artists", "artist", "creator", "channel", "uploader"),
+    )
+
+
+def validate_edits(edits):
+    result = {}
+    for key, raw in (edits or {}).items():
+        need(key in EXTRA_FIELDS, "Это поле определяется ссылкой на видео.")
+        value = raw.strip()
+        need(
+            not re.search(r"[\x00-\x1f]", value),
+            EXTRA_FIELDS[key] + " содержит управляющий символ.",
+        )
+        if value:
+            if key == "DATE":
+                need(
+                    re.fullmatch(r"[0-9]{4}", value) and value != "0000",
+                    "Укажите год четырьмя цифрами.",
+                )
+            if key in ("DISCNUMBER", "TRACKNUMBER"):
+                need(
+                    re.fullmatch(r"[0-9]{1,5}", value) and 1 <= int(value) <= 65535,
+                    EXTRA_FIELDS[key] + " должен быть от 1 до 65535.",
+                )
+                value = str(int(value))
+            if key == "YOUTUBE_UPLOAD_DATE":
+                try:
+                    if not re.fullmatch(r"[0-9]{8}", value):
+                        raise ValueError
+                    datetime.strptime(value, "%Y%m%d")
+                except ValueError:
+                    raise Problem("Укажите дату загрузки в формате ГГГГММДД.") from None
+        result[key] = value
+    return result
+
+
+def make_tags(meta, title, artist, edits=None):
     vid = meta["id"]
     url = "https://www.youtube.com/watch?v=" + vid
     t = {
@@ -473,6 +558,11 @@ def make_tags(meta, title, artist):
         value = str(meta.get(key))
         if value.isdigit() and 0 < int(value) < 65536:
             t[k] = str(int(value))
+    for key, value in validate_edits(edits).items():
+        if value:
+            t[key] = value
+        else:
+            t.pop(key, None)
     return t
 
 
@@ -536,7 +626,7 @@ def verify_tags(p, t, raw):
         need(bytes(a["covr"][0]) == raw, "Не удалось проверить обложку M4A.")
 
 
-def prepare(meta, fmt, src, image, title, artist, folder, status):
+def prepare(meta, fmt, src, image, title, artist, folder, status, edits=None):
     status("Сверяю аудиопоток и готовлю обложку…")
     folder.mkdir(parents=True, exist_ok=True)
     s = info(src)
@@ -559,7 +649,7 @@ def prepare(meta, fmt, src, image, title, artist, folder, status):
         meta.get("duration") and abs(meta["duration"] - duration) < 2,
         "Длительность не совпадает с роликом.",
     )
-    tags = make_tags(meta, title, artist)
+    tags = make_tags(meta, title, artist, edits)
     target = folder / ("track.opus" if codec == "opus" else "track.m4a")
     img = image
     if image.suffix not in (".jpg", ".jpeg", ".png"):
@@ -852,8 +942,9 @@ class Library:
         self.save(items)
         return items, view
 
-    def add(self, url, title, artist, status=print):
+    def add(self, url, title, artist, status=print, *, edits=None, snapshot=None):
         vid = youtube_id(url)
+        edits = validate_edits(edits)
         title = field(title)
         artist = field(artist)
         stem = filename(title)
@@ -879,9 +970,11 @@ class Library:
                 stem.casefold() not in occupied,
                 "Такое имя файла уже занято. Уточните название версии.",
             )
-            meta, fmt, src, img = fetch(vid, self.cache, status)
+            meta, fmt, src, img = fetch(vid, self.cache, status, snapshot)
             stage = src.parent / uuid.uuid4().hex
-            tmp, data = prepare(meta, fmt, src, img, title, artist, stage, status)
+            tmp, data = prepare(
+                meta, fmt, src, img, title, artist, stage, status, edits
+            )
             for x in items:
                 if x["pcm_sha256"] == data["pcm_sha256"]:
                     raise Problem("Такая запись уже есть — " + x["file"])

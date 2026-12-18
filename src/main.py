@@ -41,6 +41,23 @@ class Window:
         self.settings = settings
         self.default = self.library = library
         self.fields = [tk.StringVar() for _ in range(3)]
+        self.advanced = tk.BooleanVar(value=False)
+        self.tags = {
+            "TITLE": self.fields[1],
+            "ARTIST": self.fields[2],
+            **{key: tk.StringVar() for key in engine.EXTRA_FIELDS},
+        }
+        self.dirty = set()
+        self.filling = False
+        self.video = None
+        self.snapshot = None
+        self.lookup_timer = None
+        self.previewing = False
+        self.pending = False
+        self.source = tk.StringVar(value="ID YouTube · —")
+        for key, var in self.tags.items():
+            var.trace_add("write", lambda *_, k=key: self.mark_edited(k))
+        self.fields[0].trace_add("write", self.link_changed)
         self.path = tk.StringVar(value=str(library.music))
         self.message = tk.StringVar(value="Подготовка приложения…")
         self.diagnostics = tk.StringVar(value="Проверка ещё не завершена.")
@@ -51,6 +68,7 @@ class Window:
         self.release = None
         self.render()
         if hidden:
+            self.toggle.invoke()
             self.options()
             self.root.update_idletasks()
             self.root.destroy()
@@ -92,6 +110,152 @@ class Window:
             highlightthickness=0,
             cursor="hand2",
         )
+
+    def input_box(self, parent, var, compact=False):
+        box = tk.Frame(
+            parent, bg=self.bg, highlightthickness=1, highlightbackground=self.border
+        )
+        entry = tk.Entry(
+            box,
+            font=("Segoe UI", 10 if compact else 11),
+            width=19 if compact else 42,
+            bd=0,
+            bg=self.bg,
+            fg=self.ink,
+            insertbackground=self.ink,
+            textvariable=var,
+        )
+        entry.pack(fill="x", padx=10, pady=5 if compact else 8)
+        entry.bind(
+            "<FocusIn>", lambda e, b=box: b.config(highlightbackground=self.accent)
+        )
+        entry.bind(
+            "<FocusOut>", lambda e, b=box: b.config(highlightbackground=self.border)
+        )
+
+        def shortcut(event):
+            action = {
+                86: "<<Paste>>",
+                67: "<<Copy>>",
+                88: "<<Cut>>",
+                65: "<<SelectAll>>",
+            }.get(event.keycode)
+            if action:
+                event.widget.event_generate(action)
+                return "break"
+
+        entry.bind("<Control-KeyPress>", shortcut)
+        menu = tk.Menu(entry, tearoff=0)
+        for name, event in [
+            ("Вставить", "<<Paste>>"),
+            ("Копировать", "<<Copy>>"),
+            ("Выделить всё", "<<SelectAll>>"),
+        ]:
+            menu.add_command(
+                label=name, command=lambda w=entry, v=event: w.event_generate(v)
+            )
+        entry.bind("<Button-3>", lambda e, m=menu: m.tk_popup(e.x_root, e.y_root))
+        self.entries.append(entry)
+        return box
+
+    def show_advanced(self):
+        if self.advanced.get():
+            self.details.grid()
+        else:
+            self.details.grid_remove()
+        self.root.minsize(1, 1)
+        self.root.geometry("")
+        self.root.update_idletasks()
+        self.root.minsize(self.root.winfo_reqwidth(), self.root.winfo_reqheight())
+        x = self.root.winfo_x()
+        right = self.root.winfo_screenwidth() - self.root.winfo_reqwidth() - 20
+        if x > right and x < self.root.winfo_screenwidth():
+            self.root.geometry(f"+{max(0, right)}+{max(0, self.root.winfo_y())}")
+
+    def mark_edited(self, key):
+        if not self.filling:
+            self.dirty.add(key)
+
+    def fill_tags(self, values):
+        self.filling = True
+        try:
+            for key, var in self.tags.items():
+                if key not in self.dirty:
+                    var.set(values.get(key, ""))
+        finally:
+            self.filling = False
+
+    def link_changed(self, *_):
+        try:
+            vid = engine.youtube_id(self.fields[0].get())
+        except Problem:
+            vid = None
+        if vid == self.video:
+            return
+        if self.lookup_timer is not None:
+            self.root.after_cancel(self.lookup_timer)
+            self.lookup_timer = None
+        if self.video:
+            self.dirty.clear()
+            self.fill_tags({})
+        self.video = vid
+        self.source.set("ID YouTube · " + (vid or "—"))
+        self.snapshot = None
+        self.pending = bool(vid)
+        if vid:
+            self.lookup_timer = self.root.after(450, self.begin_preview)
+
+    def refresh_preview(self):
+        if self.busy:
+            return
+        if not self.video:
+            self.message.set("Вставьте ссылку на одно видео YouTube.")
+            return
+        if self.lookup_timer is not None:
+            self.root.after_cancel(self.lookup_timer)
+        self.pending = True
+        self.snapshot = None
+        self.begin_preview()
+
+    def begin_preview(self):
+        self.lookup_timer = None
+        if self.busy or not self.ready or not self.pending:
+            return
+        vid = self.video
+        self.pending = False
+        self.previewing = True
+        self.message.set("Получаю название, исполнителя и теги с YouTube…")
+
+        def lookup():
+            try:
+                return vid, engine.preview(vid), None
+            except Exception as exc:
+                return vid, None, describe(exc)
+
+        self.job("preview", lookup)
+
+    def finish_preview(self, result):
+        self.previewing = False
+        vid, snapshot, error = result
+        if vid != self.video:
+            return (
+                "Вставьте ссылку на видео." if not self.video else "Ссылка изменилась."
+            )
+        if error:
+            return (
+                "Автозаполнение недоступно. " + error + " Можно заполнить поля вручную."
+            )
+        self.snapshot = snapshot
+        meta = snapshot[1]
+        self.fill_tags(engine.suggested_tags(meta))
+        if (
+            not any(meta.get(k) for k in ("artist", "artists", "creator"))
+            and "ARTIST" not in self.dirty
+        ):
+            if not self.tags["ARTIST"].get():
+                return "YouTube не указал исполнителя. Введите его вручную."
+            return "YouTube не указал исполнителя. Подставлено название канала."
+        return "Данные получены с YouTube. Перед добавлением их можно изменить."
 
     def render(self):
         for widget in self.root.winfo_children():
@@ -150,8 +314,11 @@ class Window:
         self.button(dest, "Сбросить", lambda: self.change(self.default.music)).grid(
             row=0, column=2, rowspan=2
         )
-        card = tk.Frame(root, bg=self.paper, padx=18, pady=14)
-        card.pack(fill="x", padx=20, pady=(10, 0))
+        body = tk.Frame(root, bg=self.bg)
+        body.pack(fill="x", padx=20, pady=(10, 0))
+        body.columnconfigure(0, weight=1)
+        card = tk.Frame(body, bg=self.paper, padx=18, pady=14)
+        card.grid(row=0, column=0, sticky="nsew")
         card.columnconfigure(0, weight=1)
         self.entries = []
         for i, caption in enumerate(
@@ -160,9 +327,7 @@ class Window:
             self.label(card, caption, 10, True).grid(
                 row=i * 2, column=0, columnspan=2, sticky="w", pady=(2, 6)
             )
-            box = tk.Frame(
-                card, bg=self.bg, highlightthickness=1, highlightbackground=self.border
-            )
+            box = self.input_box(card, self.fields[i])
             box.grid(
                 row=i * 2 + 1,
                 column=0,
@@ -170,51 +335,44 @@ class Window:
                 sticky="ew",
                 pady=(0, 9),
             )
-            entry = tk.Entry(
-                box,
-                font=("Segoe UI", 11),
-                width=42,
-                bd=0,
-                bg=self.bg,
-                fg=self.ink,
-                insertbackground=self.ink,
-                textvariable=self.fields[i],
-            )
-            entry.pack(fill="x", padx=10, pady=8)
-            entry.bind(
-                "<FocusIn>", lambda e, b=box: b.config(highlightbackground=self.accent)
-            )
-            entry.bind(
-                "<FocusOut>", lambda e, b=box: b.config(highlightbackground=self.border)
-            )
-            entry.bind(
+            self.entries[-1].bind(
                 "<Return>",
                 lambda e, n=i: self.entries[n + 1].focus_set() if n < 2 else self.add(),
             )
-
-            def shortcut(event):
-                action = {
-                    86: "<<Paste>>",
-                    67: "<<Copy>>",
-                    88: "<<Cut>>",
-                    65: "<<SelectAll>>",
-                }.get(event.keycode)
-                if action:
-                    event.widget.event_generate(action)
-                    return "break"
-
-            entry.bind("<Control-KeyPress>", shortcut)
-            menu = tk.Menu(entry, tearoff=0)
-            for name, event in [
-                ("Вставить", "<<Paste>>"),
-                ("Копировать", "<<Copy>>"),
-                ("Выделить всё", "<<SelectAll>>"),
-            ]:
-                menu.add_command(
-                    label=name, command=lambda w=entry, v=event: w.event_generate(v)
-                )
-            entry.bind("<Button-3>", lambda e, m=menu: m.tk_popup(e.x_root, e.y_root))
-            self.entries.append(entry)
+        self.toggle = tk.Checkbutton(
+            card,
+            text="Дополнительно",
+            variable=self.advanced,
+            command=self.show_advanced,
+            bg=self.paper,
+            fg=self.link,
+            selectcolor=self.bg,
+            activebackground=self.paper,
+            activeforeground=self.link,
+            cursor="hand2",
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+        )
+        self.toggle.grid(row=6, column=0, sticky="w")
+        self.refresh_btn = self.button(card, "Обновить теги", self.refresh_preview)
+        self.refresh_btn.grid(row=6, column=1, sticky="e")
+        self.details = tk.Frame(body, bg=self.paper, padx=14, pady=10)
+        self.details.columnconfigure((0, 1), weight=1, uniform="tags")
+        for n, (key, label) in enumerate(engine.EXTRA_FIELDS.items()):
+            row, col = divmod(n, 2)
+            self.label(self.details, label, 9, True, self.muted).grid(
+                row=2 * row, column=col, sticky="w", padx=4
+            )
+            self.input_box(self.details, self.tags[key], compact=True).grid(
+                row=2 * row + 1, column=col, sticky="ew", padx=4, pady=(2, 6)
+            )
+            self.entries[-1].bind("<Return>", lambda e: self.add())
+        self.label(self.details, self.source, 9, False, self.muted).grid(
+            row=10, column=0, columnspan=2, sticky="w", padx=4
+        )
+        self.details.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+        if not self.advanced.get():
+            self.details.grid_remove()
         self.paste_btn = self.button(card, "Вставить", self.paste)
         self.paste_btn.grid(row=1, column=1, padx=(8, 0), pady=(0, 9))
         style = ttk.Style()
@@ -371,6 +529,9 @@ class Window:
             self.root.destroy()
 
     def state(self):
+        self.refresh_btn.configure(
+            state="normal" if self.ready and not self.busy else "disabled"
+        )
         self.submit.configure(
             text="Добавить трек" if self.ready or self.busy else "Повторить проверку",
             state="disabled" if self.busy else "normal",
@@ -379,15 +540,21 @@ class Window:
             self.bar.start(14)
         else:
             self.bar.stop()
-        for w in self.entries + [self.paste_btn]:
-            w.configure(state="disabled" if self.busy and self.ready else "normal")
+        for w in self.entries + [self.paste_btn, self.toggle]:
+            w.configure(
+                state="disabled"
+                if self.busy and self.ready and not self.previewing
+                else "normal"
+            )
 
     def status(self, text):
         self.q.put(("status", text))
 
     def job(self, kind, fn):
         self.busy = True
-        self.banner.set("Подготовка" if kind == "setup" else "В работе")
+        self.banner.set(
+            {"setup": "Подготовка", "preview": "Читаю теги"}.get(kind, "В работе")
+        )
         self.state()
 
         def worker():
@@ -445,7 +612,18 @@ class Window:
         if not all(v.strip() for v in values):
             self.message.set("Нужны ссылка, название и исполнитель.")
             return
-        self.job("added", lambda: self.library.add(*values, status=self.status))
+        edits = (
+            {k: self.tags[k].get() for k in engine.EXTRA_FIELDS if k in self.dirty}
+            if self.advanced.get()
+            else None
+        )
+        snapshot = self.snapshot
+        self.job(
+            "added",
+            lambda: self.library.add(
+                *values, status=self.status, edits=edits, snapshot=snapshot
+            ),
+        )
 
     def poll(self):
         while not self.q.empty():
@@ -479,10 +657,11 @@ class Window:
                         + self.release["tag_name"]
                         + " · откройте настройки для установки."
                     )
+            elif kind == "preview":
+                text = self.finish_preview(value)
             elif kind == "added":
                 row, count, ok = value
-                for field in self.fields:
-                    field.set("")
+                self.fields[0].set("")
                 text = f"Добавлено · {row['file']}\n{row['codec'].upper()}  ·  {row['cover']}  ·  Треков в папке — {count}"
                 if not ok:
                     text += "\nЗакройте tracks.csv для обновления таблицы."
@@ -499,6 +678,8 @@ class Window:
             )
             self.banner.set("Готово" if self.ready else "Нужна проверка")
             self.state()
+            if self.pending and self.lookup_timer is None:
+                self.begin_preview()
         self.root.after(80, self.poll)
 
 
@@ -540,9 +721,14 @@ def main():
         with engine.lock(DATA):
             engine.runtime = Runtime(settings["mode"]).resolve()
         if args.track:
-            if len(args.track) != 3:
-                raise Problem("Укажите URL, название и исполнителя.")
-            print(lib.add(*args.track)[0]["file"])
+            snapshot = None
+            if len(args.track) == 1:
+                snapshot = engine.preview(engine.youtube_id(args.track[0]))
+                tags = engine.suggested_tags(snapshot[1])
+                args.track.extend([tags["TITLE"], tags["ARTIST"]])
+            if len(args.track) != 3 or not all(args.track):
+                raise Problem("Укажите URL либо URL, название и исполнителя.")
+            print(lib.add(*args.track, snapshot=snapshot)[0]["file"])
         return 0
     except Exception as e:
         (DATA / "last-error.txt").write_text(describe(e), encoding="utf-8")

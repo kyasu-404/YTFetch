@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import engine as e
+import main
 import packages
 import releases
 import runtime
@@ -16,6 +17,93 @@ from PIL import Image
 
 
 class TestApp(unittest.TestCase):
+    def test_suggestions(self):
+        source = dict(
+            id="a" * 11,
+            title="Video",
+            channel="Channel",
+            categories=["Music"],
+            upload_date="20250201",
+        )
+        tags = e.suggested_tags(source)
+        self.assertEqual(
+            (tags["TITLE"], tags["ARTIST"], tags["DATE"], tags["GENRE"]),
+            ("Video", "Channel", "2025", "Music"),
+        )
+        source.update(
+            track="Song", artist="Singer", release_date="20230201", album="Record"
+        )
+        tags = e.suggested_tags(source)
+        self.assertEqual(
+            (tags["TITLE"], tags["ARTIST"], tags["DATE"]), ("Song", "Singer", "2023")
+        )
+        source["artists"] = ["A", "B"]
+        self.assertEqual(e.suggested_tags(source)["ARTIST"], "A, B")
+        edited = e.make_tags(
+            source,
+            "Name",
+            "Author",
+            {"ALBUM": "", "TRACKNUMBER": "01", "COMMENT": "Note"},
+        )
+        self.assertNotIn("ALBUM", edited)
+        self.assertEqual(edited["TRACKNUMBER"], "1")
+        self.assertEqual(edited["PURL"], tags["COMMENT"])
+        self.assertEqual(edited["YOUTUBE_ID"], source["id"])
+        self.assertEqual(e.make_tags(source, "Name", "Author")["ALBUM"], "Record")
+
+    def test_invalid_edits(self):
+        for key, value in [
+            ("TRACKNUMBER", "-1"),
+            ("DISCNUMBER", "65536"),
+            ("DATE", "24"),
+            ("YOUTUBE_UPLOAD_DATE", "20250229"),
+            ("PURL", "another"),
+        ]:
+            with self.subTest(key=key), self.assertRaises(e.Problem):
+                e.validate_edits({key: value})
+
+    def test_form(self):
+        with (
+            patch.object(main.Window, "prepare"),
+            patch.object(main.tk.Tk, "mainloop"),
+            patch.object(main.tk.Tk, "deiconify"),
+            patch.object(main.tk.Tk, "after"),
+        ):
+            win = main.Window(e.Library(), main.DEFAULTS.copy())
+            self.addCleanup(win.root.destroy)
+            win.ready = True
+            old = "a" * 11
+            vid = "b" * 11
+            win.fields[0].set(old)
+            win.fields[0].set(vid)
+            win.finish_preview((old, (0, dict(id=old, title="Wrong")), None))
+            self.assertEqual(win.tags["TITLE"].get(), "")
+            win.tags["TITLE"].set("Manual")
+            win.finish_preview(
+                (
+                    vid,
+                    (0, dict(id=vid, title="Video", artist="Artist", album="Album")),
+                    None,
+                )
+            )
+            self.assertEqual(win.tags["TITLE"].get(), "Manual")
+            self.assertEqual(win.tags["ARTIST"].get(), "Artist")
+            self.assertFalse(win.advanced.get())
+            win.toggle.invoke()
+            self.assertEqual(win.tags["ALBUM"].get(), "Album")
+            win.tags["ALBUM"].set("Edited")
+            with (
+                patch.object(win, "job", side_effect=lambda kind, fn: fn()),
+                patch.object(win.library, "add") as add,
+            ):
+                win.add()
+                self.assertEqual(add.call_args.kwargs["edits"], {"ALBUM": "Edited"})
+                win.toggle.invoke()
+                win.add()
+                self.assertIsNone(add.call_args.kwargs["edits"])
+            win.fields[0].set("")
+            self.assertTrue(all(not v.get() for v in win.tags.values()))
+
     def test_links(self):
         for url in [
             "youtu.be/0123456789a",
@@ -120,7 +208,7 @@ class TestApp(unittest.TestCase):
             folder = Path(td)
             lib = e.Library(folder, folder / "state")
 
-            def fixture(vid, cache, status):
+            def fixture(vid, cache, status, snapshot=None):
                 aac = vid.startswith("a")
                 d = cache / vid
                 d.mkdir(parents=True, exist_ok=True)
@@ -144,7 +232,22 @@ class TestApp(unittest.TestCase):
                 )
 
             with patch.object(e, "fetch", fixture):
-                first, count, ok = lib.add("0" * 11, "Аудио", "Test")
+                edits = dict(
+                    ALBUM="Запись",
+                    ALBUMARTIST="Группа",
+                    COMPOSER="Автор",
+                    GENRE="Jazz",
+                    TRACKNUMBER="02",
+                    DISCNUMBER="1",
+                    DATE="2024",
+                    COMMENT="Тест",
+                    ORIGINAL_TITLE="Original",
+                    YOUTUBE_UPLOAD_DATE="20240229",
+                )
+                first, count, ok = lib.add("0" * 11, "Аудио", "Test", edits=edits)
+                self.assertEqual(
+                    e.OggOpus(folder / first["file"])["tracknumber"], ["2"]
+                )
                 self.assertTrue(ok)
                 self.assertEqual(first["codec"], "opus")
                 self.assertEqual(first["cover"], "320×180")
@@ -152,7 +255,8 @@ class TestApp(unittest.TestCase):
                     lib.add("0" * 11, "X", "Y")
                 with self.assertRaisesRegex(e.Problem, "Такая запись"):
                     lib.add("1" * 11, "X", "Y")
-                other, count, ok = lib.add("a" * 11, "Аудио", "歌手")
+                other, count, ok = lib.add("a" * 11, "Аудио", "歌手", edits=edits)
+                self.assertEqual(e.MP4(folder / other["file"])["©alb"], ["Запись"])
                 self.assertEqual(other["file"], "Аудио [歌手].m4a")
                 self.assertEqual(count, 2)
                 self.assertEqual(first["sha256"], e.digest(folder / first["file"]))
