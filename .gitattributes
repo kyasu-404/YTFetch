@@ -1,0 +1,7 @@
+* text=auto
+*.py text eol=lf
+*.ps1 text eol=crlf
+*.yml text eol=lf
+*.ico binary
+*.png binary
+notices/*.txt -whitespace
