@@ -256,23 +256,23 @@ def analyze_formats(meta):
             fps = _stream_fps(f) or 0
             rate = float(f.get("vbr") or f.get("tbr") or 0)
 
-            # MKV-кандидат
+            # MKV-кандидат (приоритет SDR строго выше способа объединения потоков)
             if has_any_audio:
                 if not is_muxed and best_mkv_audio is not None:
                     cand = _make_candidate(
                         f, best_mkv_audio, container=FORMAT_MKV, is_muxed=False, has_audio=True
                     )
-                    mkv_candidates.append(((1, not hdr, fps, mkv_codec_rank[vfam], rate), cand))
+                    mkv_candidates.append(((not hdr, 1, fps, mkv_codec_rank[vfam], rate), cand))
                 elif is_muxed:
                     cand = _make_candidate(
                         f, None, container=FORMAT_MKV, is_muxed=True, has_audio=True
                     )
-                    mkv_candidates.append(((0, not hdr, fps, mkv_codec_rank[vfam], rate), cand))
+                    mkv_candidates.append(((not hdr, 0, fps, mkv_codec_rank[vfam], rate), cand))
             else:
                 cand = _make_candidate(
                     f, None, container=FORMAT_MKV, is_muxed=False, has_audio=False
                 )
-                mkv_candidates.append(((1, not hdr, fps, mkv_codec_rank[vfam], rate), cand))
+                mkv_candidates.append(((not hdr, 1, fps, mkv_codec_rank[vfam], rate), cand))
 
             # MP4-кандидат (строго H.264 + AAC, либо H.264 без звука только если звука нет вообще)
             if vfam == "h264":
@@ -281,17 +281,17 @@ def analyze_formats(meta):
                         cand = _make_candidate(
                             f, best_mp4_audio, container=FORMAT_MP4, is_muxed=False, has_audio=True
                         )
-                        mp4_candidates.append(((1, not hdr, fps, rate), cand))
+                        mp4_candidates.append(((not hdr, 1, fps, rate), cand))
                     elif is_muxed and _acodec_family(f.get("acodec")) == "aac":
                         cand = _make_candidate(
                             f, None, container=FORMAT_MP4, is_muxed=True, has_audio=True
                         )
-                        mp4_candidates.append(((0, not hdr, fps, rate), cand))
+                        mp4_candidates.append(((not hdr, 0, fps, rate), cand))
                 else:
                     cand = _make_candidate(
                         f, None, container=FORMAT_MP4, is_muxed=False, has_audio=False
                     )
-                    mp4_candidates.append(((1, not hdr, fps, rate), cand))
+                    mp4_candidates.append(((not hdr, 1, fps, rate), cand))
 
         if not mkv_candidates:
             continue
@@ -785,20 +785,36 @@ def download_video(
             raw_dur = meta.get("duration")
             duration = float(raw_dur) if isinstance(raw_dur, (int, float)) and raw_dur > 0 else None
 
-            # Этап 1: Загрузка видео
+            # Этап 1: Загрузка видео (при исчезновении потока раньше 300 с — обновляем каталог)
+            def _download_or_refresh(fid, subdir, pct_start, pct_span):
+                try:
+                    return _download_single_stream(
+                        vid,
+                        fid,
+                        work / subdir,
+                        pct_start,
+                        pct_span,
+                        progress=progress,
+                        cancel=cancel,
+                    )
+                except engine.Problem as exc:
+                    if (
+                        isinstance(exc, engine.FormatUnavailable)
+                        or "Выбранный поток недоступен" in str(exc)
+                    ):
+                        status("Выбранный поток недоступен — обновляю список форматов…")
+                        fresh_meta = engine.read_metadata(vid, cancel=cancel)
+                        raise MetadataChanged(
+                            (time.monotonic(), fresh_meta),
+                            "Выбранный поток стал недоступен. Список доступных форматов обновлён — проверьте параметры и повторите скачивание.",
+                        ) from None
+                    raise
+
             notify_stage("video")
             if progress:
                 progress(2)
             v_span = 63 if has_audio_step else 83
-            v_file = _download_single_stream(
-                vid,
-                cand.video_format_id,
-                work / "v",
-                2,
-                v_span,
-                progress=progress,
-                cancel=cancel,
-            )
+            v_file = _download_or_refresh(cand.video_format_id, "v", 2, v_span)
 
             # Этап 2: Загрузка звука (если раздельный поток)
             a_file = None
@@ -806,15 +822,7 @@ def download_video(
                 notify_stage("audio")
                 if progress:
                     progress(65)
-                a_file = _download_single_stream(
-                    vid,
-                    cand.audio_format_id,
-                    work / "a",
-                    65,
-                    20,
-                    progress=progress,
-                    cancel=cancel,
-                )
+                a_file = _download_or_refresh(cand.audio_format_id, "a", 65, 20)
 
             # Этап 3: Объединение без перекодирования
             notify_stage("merge")

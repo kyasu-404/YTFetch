@@ -397,6 +397,68 @@ class TestVideoSelection(unittest.TestCase):
         self.assertTrue(plan_4k.candidate.is_hdr)
         self.assertIn("HDR", plan_4k.summary_line)
 
+    def test_sdr_muxed_beats_hdr_separate_same_resolution(self):
+        import video
+
+        meta = self._meta(
+            [
+                {
+                    "format_id": "22",
+                    "vcodec": "avc1.64001F",
+                    "acodec": "mp4a.40.2",
+                    "width": 1280,
+                    "height": 720,
+                    "fps": 30,
+                    "ext": "mp4",
+                    "dynamic_range": "SDR",
+                },
+                {
+                    "format_id": "334",
+                    "vcodec": "vp9",
+                    "acodec": "none",
+                    "width": 1280,
+                    "height": 720,
+                    "fps": 60,
+                    "ext": "webm",
+                    "dynamic_range": "HDR10",
+                },
+                {
+                    "format_id": "298_hdr",
+                    "vcodec": "avc1.640020",
+                    "acodec": "none",
+                    "width": 1280,
+                    "height": 720,
+                    "fps": 60,
+                    "ext": "mp4",
+                    "dynamic_range": "HDR10",
+                },
+                {
+                    "format_id": "140",
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.2",
+                    "ext": "m4a",
+                    "abr": 128,
+                },
+                {
+                    "format_id": "251",
+                    "vcodec": "none",
+                    "acodec": "opus",
+                    "ext": "webm",
+                    "abr": 160,
+                },
+            ]
+        )
+        cat = video.analyze_formats(meta)
+        plan_mkv = video.resolve_selection(cat, "tier:720", video.FORMAT_MKV)
+        self.assertIsInstance(plan_mkv, video.VideoPlan)
+        self.assertFalse(plan_mkv.candidate.is_hdr)
+        self.assertEqual(plan_mkv.candidate.video_format_id, "22")
+
+        plan_mp4 = video.resolve_selection(cat, "tier:720", video.FORMAT_MP4)
+        self.assertIsInstance(plan_mp4, video.VideoPlan)
+        self.assertFalse(plan_mp4.candidate.is_hdr)
+        self.assertEqual(plan_mp4.candidate.video_format_id, "22")
+
     def test_muxed_fallback_without_separate_audio(self):
         import video
 
@@ -691,6 +753,62 @@ class TestVideoPipeline(unittest.TestCase):
             self.assertEqual(ctx.exception.snapshot[1], changed_meta)
             yt_mock.assert_not_called()
 
+    def test_download_video_unavailable_format_within_300s_refreshes_catalog(self):
+        import contextlib
+        import time
+        import video
+
+        meta = self._sample_meta()
+        cat = video.analyze_formats(meta)
+        plan = video.resolve_selection(cat, video.QUALITY_UP_TO_1080, video.FORMAT_MP4)
+        refreshed_meta = {
+            "id": "0123456789a",
+            "title": "Demo Video",
+            "duration": 10,
+            "formats": [
+                {
+                    "format_id": "136",
+                    "vcodec": "avc1.4d401f",
+                    "acodec": "none",
+                    "width": 1280,
+                    "height": 720,
+                    "fps": 30,
+                    "ext": "mp4",
+                },
+                {
+                    "format_id": "140",
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.2",
+                    "ext": "m4a",
+                    "abr": 128,
+                },
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            target_dir = Path(td)
+            with (
+                patch.object(e.runtime, "server", side_effect=lambda *a, **kw: contextlib.nullcontext()),
+                patch.object(
+                    e,
+                    "yt",
+                    side_effect=e.Problem("Выбранный поток недоступен. Повторите попытку."),
+                ),
+                patch.object(e, "read_metadata", return_value=refreshed_meta) as rm_mock,
+            ):
+                with self.assertRaises(video.MetadataChanged) as ctx:
+                    video.download_video(
+                        "0123456789a",
+                        plan,
+                        target_dir,
+                        lambda _s: None,
+                        snapshot=(time.monotonic(), meta),
+                        quality_pref=video.QUALITY_UP_TO_1080,
+                        format_pref=video.FORMAT_MP4,
+                    )
+            rm_mock.assert_called_once()
+            self.assertEqual(ctx.exception.snapshot[1], refreshed_meta)
+
     def test_download_video_re_resolves_filename_collision_under_lock(self):
         import contextlib
         import time
@@ -855,6 +973,16 @@ class TestVideoPipeline(unittest.TestCase):
 
 
 class TestVideoGUI(unittest.TestCase):
+    def setUp(self):
+        import main
+
+        self._tmp_settings_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp_settings_dir.cleanup)
+        self._settings_path = Path(self._tmp_settings_dir.name) / "settings.json"
+        settings_patch = patch.object(main, "SETTINGS", self._settings_path)
+        settings_patch.start()
+        self.addCleanup(settings_patch.stop)
+
     def _make_window(self, settings=None, *, music_dir=None, video_dir=None):
         import main
 
@@ -1069,6 +1197,15 @@ class TestVideoGUI(unittest.TestCase):
             self.assertEqual(win.submit.cget("text"), "Скачать видео")
             self.assertEqual(str(win.submit.cget("state")), "normal")
 
+            # 6. Пустой каталог форматов -> Повторить запрос (normal) и повторный запрос по нажатию
+            win.finish_preview((vid, (20.0, {"id": vid, "title": "No Formats", "formats": []}), None, None))
+            win.state()
+            self.assertEqual(win.submit.cget("text"), "Повторить запрос")
+            self.assertEqual(str(win.submit.cget("state")), "normal")
+            with patch.object(win, "refresh_preview") as ref_mock:
+                win.primary_action()
+                ref_mock.assert_called_once()
+
     def test_mode_switcher_locked_during_download_and_metadata_changed_refreshes_ui(self):
         import main
 
@@ -1233,6 +1370,16 @@ class TestVideoGUI(unittest.TestCase):
             with patch.object(win.root, "wm_state", return_value="zoomed"):
                 win.fit_window(preserve_user_width=True)
             self.assertEqual(len(recorded_geoms), before_count)
+
+    def test_gui_tests_isolated_from_real_settings_file(self):
+        import main
+        import releases
+
+        self.assertNotEqual(
+            main.SETTINGS.resolve(),
+            (releases.DATA / "settings.json").resolve(),
+        )
+        self.assertEqual(releases.VERSION, "1.3.0")
 
     def test_smoke_test_covers_both_themes_and_both_modes(self):
         import main

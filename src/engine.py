@@ -52,6 +52,10 @@ class Cancelled(Problem):
     pass
 
 
+class FormatUnavailable(Problem):
+    pass
+
+
 def check_cancel(cancel):
     if cancel is not None and cancel.is_set():
         raise Cancelled("Операция отменена.")
@@ -184,6 +188,8 @@ def _map_command_error(tool, returncode, stderr_bytes):
         ("timed out", "Нет ответа от сервера. Повторите попытку."),
     ]:
         if key in err:
+            if key == "requested format":
+                raise FormatUnavailable(msg)
             raise Problem(msg)
     raise Problem(
         f"{tool} завершился с ошибкой {returncode}. Проверьте доступность видео и программы."

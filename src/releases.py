@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 REPO = "kyasu-404/YTFetch"
 ROOT = (
     Path(sys.executable).parent

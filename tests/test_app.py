@@ -65,6 +65,8 @@ class TestApp(unittest.TestCase):
 
     def test_form(self):
         with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(main, "SETTINGS", Path(td) / "settings.json"),
             patch.object(main.Window, "prepare"),
             patch.object(main.tk.Tk, "mainloop"),
             patch.object(main.tk.Tk, "deiconify"),
@@ -362,6 +364,7 @@ class TestApp(unittest.TestCase):
                 {"items": [dict(youtube_id="d" * 11, file="Existing.opus")]},
             )
             with (
+                patch.object(main, "SETTINGS", folder / "settings.json"),
                 patch.object(main.Window, "prepare"),
                 patch.object(main.tk.Tk, "mainloop"),
                 patch.object(main.tk.Tk, "deiconify"),

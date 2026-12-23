@@ -2085,6 +2085,8 @@ class Window:
             return ("Получить сведения", False)
         if self.snapshot is None:
             return ("Повторить запрос" if self.preview_failed else "Получить сведения", True)
+        if self.video_panel.catalog is not None and not self.video_panel.catalog.tiers:
+            return ("Повторить запрос", True)
         res = self.video_panel.current_resolution()
         return ("Скачать видео", isinstance(res, video.VideoPlan))
 
@@ -2248,7 +2250,10 @@ class Window:
                 self.message.set("Вставьте ссылку на одно видео YouTube.")
                 self.set_status_style("warn")
                 return
-            if self.snapshot is None:
+            if self.snapshot is None or (
+                self.video_panel.catalog is not None
+                and not self.video_panel.catalog.tiers
+            ):
                 self.refresh_preview()
                 return
             self.download_video_job()
