@@ -6,6 +6,7 @@ import ctypes.wintypes as wt
 import io
 import os
 import queue
+import re
 import subprocess as sp
 import sys
 import threading
@@ -16,8 +17,10 @@ from tkinter import filedialog, ttk
 from urllib.error import HTTPError, URLError
 
 import engine
+import panels
 import sv_ttk
 import updater
+import video
 from PIL import Image, ImageDraw, ImageOps, ImageTk
 from releases import DATA, ROOT, VERSION, Problem, read_json, write_json
 from runtime import MODES, Runtime
@@ -43,6 +46,11 @@ DEFAULTS = dict(
     last_dir="",
     recent=[],
     last=0,
+    media_mode="audio",
+    video_dir="",
+    video_recent=[],
+    video_quality=video.QUALITY_UP_TO_1080,
+    video_format=video.FORMAT_MP4,
 )
 COVER_SIZE = 72
 MAX_RECENT = 5
@@ -207,12 +215,14 @@ def parse_report_rows(report):
 
 
 class Window:
-    def __init__(self, library, settings, hidden=False, default_dir=None):
+    def __init__(
+        self, library, settings, hidden=False, default_dir=None, video_dir=None
+    ):
         self.root = tk.Tk()
         self.root.withdraw()
         self.hidden = hidden
         self.root.title("YTFetch")
-        self.root.resizable(True, False)
+        self.root.resizable(True, True)
         self.root.iconbitmap(str(Path(__file__).with_name("app.ico")))
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.settings = settings
@@ -220,6 +230,21 @@ class Window:
         self.default = (
             engine.Library(default_dir) if default_dir is not None else library
         )
+        self.media_mode = (
+            settings.get("media_mode")
+            if settings.get("media_mode") in ("audio", "video")
+            else "audio"
+        )
+        if video_dir is not None and Path(video_dir).is_dir():
+            self.video_dir = Path(video_dir).resolve()
+        elif (
+            settings.get("remember_dir", True)
+            and settings.get("video_dir")
+            and Path(settings["video_dir"]).is_dir()
+        ):
+            self.video_dir = Path(settings["video_dir"]).resolve()
+        else:
+            self.video_dir = self.default.music
         self.fields = [tk.StringVar() for _ in range(3)]
         self.advanced = tk.BooleanVar(value=False)
         self.tags = {
@@ -236,8 +261,10 @@ class Window:
         self.cover_photo = None
         self.icon = None
         self.last_saved = None
+        self.last_saved_video = None
         self.lookup_timer = None
         self.previewing = False
+        self.preview_failed = False
         self.pending = False
         self.cancel_event = None
         self.cancellable = False
@@ -257,6 +284,7 @@ class Window:
         self._vector_ready = set()
         self._folder_stems = set()
         self._folder_by_vid = {}
+        self._video_occupied = set()
         self._theme_preview = None
         try:
             self.dpi_scale = max(
@@ -299,13 +327,17 @@ class Window:
         except tk.TclError:
             pass
         self.build_ui()
+        self._apply_mode_ui(fit=False)
         self.apply_theme()
         self.update_folder_info()
         self.update_preview_details()
         self.state()
+        self.fit_window(preserve_user_width=False)
 
         if hidden:
             self.toggle.invoke()
+            self.set_media_mode("video")
+            self.set_media_mode("audio")
             self.options()
             self.root.update_idletasks()
             self.root.destroy()
@@ -435,10 +467,11 @@ class Window:
         outer = ttk.Frame(root, padding=(16, 12, 16, 14))
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(3, weight=1)
 
         # Row 0: Header
         top = ttk.Frame(outer)
-        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         self.icon_lbl = ttk.Label(top)
         self.icon_lbl.pack(side="left", padx=(0, 10))
         ttk.Label(top, text="YTFetch", style="Title.TLabel").pack(side="left")
@@ -454,9 +487,28 @@ class Window:
         )
         self.theme_btn.pack(side="right", padx=(0, 6))
 
-        # Row 1: Destination folder card (flat grid — zero extra header frame)
+        # Row 1: Audio / Video mode switcher
+        mode_bar = ttk.Frame(outer)
+        mode_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        mode_bar.columnconfigure((0, 1), weight=1, uniform="mode")
+        self.mode_audio_btn = ttk.Button(
+            mode_bar,
+            text="Аудио",
+            style="SegActive.TButton",
+            command=lambda: self.set_media_mode("audio"),
+        )
+        self.mode_audio_btn.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.mode_video_btn = ttk.Button(
+            mode_bar,
+            text="Видео",
+            style="Seg.TButton",
+            command=lambda: self.set_media_mode("video"),
+        )
+        self.mode_video_btn.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+
+        # Row 2: Destination folder card (flat grid — zero extra header frame)
         dest = ttk.Frame(outer, style="Card.TFrame", padding=(14, 10))
-        dest.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        dest.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 10))
         dest.columnconfigure(0, weight=1)
         ttk.Label(dest, text="Папка сохранения", style="CardSection.TLabel").grid(
             row=0, column=0, sticky="w", pady=(0, 6)
@@ -481,16 +533,15 @@ class Window:
         )
         self.reset_dir_btn.grid(row=1, column=2)
 
-        # Row 2: Main card + optional extra tags card
+        # Row 3: Main card + optional extra tags card
         body = ttk.Frame(outer)
-        body.grid(row=2, column=0, columnspan=2, sticky="nsew")
+        body.grid(row=3, column=0, columnspan=2, sticky="nsew")
         body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
 
         card = ttk.Frame(body, style="Card.TFrame", padding=(16, 12))
         card.grid(row=0, column=0, sticky="nsew")
         card.columnconfigure(0, weight=1)
-
-        self.entries = []
 
         # URL input (dedicated row so entry stretches right up to ✕ and Вставить)
         ttk.Label(
@@ -502,8 +553,7 @@ class Window:
         url_entry = ttk.Entry(url_row, textvariable=self.fields[0], width=40)
         url_entry.grid(row=0, column=0, sticky="ew")
         self.bind_entry_helpers(url_entry)
-        url_entry.bind("<Return>", lambda _e: self.entries[1].focus_set())
-        self.entries.append(url_entry)
+        url_entry.bind("<Return>", self._on_url_return)
 
         self.clear_btn = ttk.Button(
             url_row,
@@ -545,105 +595,55 @@ class Window:
         self.dup_lbl.grid(row=2, column=1, sticky="w")
         self.dup_lbl.grid_remove()
 
-        # Title + Swap button directly in card grid
-        self.main_labels["TITLE"] = ttk.Label(
-            card, text="Название трека", style="CardField.TLabel"
-        )
-        self.main_labels["TITLE"].grid(row=3, column=0, sticky="w", pady=(0, 4))
-        self.swap_btn = ttk.Button(
+        # Mode-specific panels (independent controllers inside card)
+        self.audio_panel = panels.AudioPanel(
             card,
-            text="↕ Поменять местами",
-            style="Card.Toolbutton",
-            command=self.swap_title_artist,
+            body,
+            fields=self.fields,
+            tags=self.tags,
+            advanced=self.advanced,
+            source_var=self.source,
+            validation_var=self.validation_var,
+            px=self.px,
+            bind_entry_helpers=self.bind_entry_helpers,
+            on_swap=self.swap_title_artist,
+            on_toggle_advanced=self.show_advanced,
+            on_reset_edits=self.reset_edits,
+            on_refresh_preview=self.refresh_preview,
+            on_submit=self.add,
         )
-        self.swap_btn.grid(row=3, column=1, columnspan=2, sticky="e", pady=(0, 4))
-
-        title_entry = ttk.Entry(card, textvariable=self.fields[1])
-        title_entry.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 8))
-        self.bind_entry_helpers(title_entry)
-        title_entry.bind("<Return>", lambda _e: self.entries[2].focus_set())
-        self.entries.append(title_entry)
-
-        # Artist
-        self.main_labels["ARTIST"] = ttk.Label(
-            card, text="Исполнитель", style="CardField.TLabel"
-        )
-        self.main_labels["ARTIST"].grid(
-            row=5, column=0, columnspan=3, sticky="w", pady=(0, 4)
-        )
-        artist_entry = ttk.Entry(card, textvariable=self.fields[2])
-        artist_entry.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(0, 12))
-        self.bind_entry_helpers(artist_entry)
-        artist_entry.bind("<Return>", lambda _e: self.add())
-        self.entries.append(artist_entry)
-
-        # Card footer: switch on left, reset + refresh grouped cleanly on right
-        self.toggle = ttk.Checkbutton(
+        self.video_panel = panels.VideoPanel(
             card,
-            text="Дополнительные теги",
-            variable=self.advanced,
-            command=self.show_advanced,
-            style="Switch.TCheckbutton",
+            saved_quality=self.settings.get("video_quality", video.QUALITY_UP_TO_1080),
+            saved_format=self.settings.get("video_format", video.FORMAT_MP4),
+            px=self.px,
+            on_prefs_changed=self._on_video_prefs_changed,
+            on_selection_changed=self._on_video_selection_changed,
         )
-        self.toggle.grid(row=7, column=0, sticky="w")
-        tag_actions = ttk.Frame(card, style="CardInner.TFrame")
-        tag_actions.grid(row=7, column=1, columnspan=2, sticky="e")
-        self.reset_tags_btn = ttk.Button(
-            tag_actions,
-            text="Сбросить правки",
-            style="Card.Toolbutton",
-            command=self.reset_edits,
-        )
-        self.reset_tags_btn.pack(side="left", padx=(0, 6))
-        self.refresh_btn = ttk.Button(
-            tag_actions, text="Обновить теги", command=self.refresh_preview
-        )
-        self.refresh_btn.pack(side="left")
 
-        # Extra tags expandable panel
-        self.details = ttk.Frame(body, style="Card.TFrame", padding=(14, 12))
-        self.details.columnconfigure((0, 1), weight=1, uniform="tags")
-        for n, (key, caption) in enumerate(engine.EXTRA_FIELDS.items()):
-            row, col = divmod(n, 2)
-            lbl = ttk.Label(self.details, text=caption, style="ExtraField.TLabel")
-            lbl.grid(row=2 * row, column=col, sticky="w", padx=4, pady=(2, 2))
-            entry = ttk.Entry(self.details, textvariable=self.tags[key], width=20)
-            entry.grid(row=2 * row + 1, column=col, sticky="ew", padx=4, pady=(0, 6))
-            self.bind_entry_helpers(entry)
-            entry.bind("<Return>", lambda _e: self.add())
-            self.entries.append(entry)
-            self.extra_entries[key] = entry
-            self.extra_labels[key] = (lbl, caption)
+        # Preserve compatibility references for audio controls
+        self.entries = [url_entry] + self.audio_panel.entries
+        self.main_labels = self.audio_panel.main_labels
+        self.extra_entries = self.audio_panel.extra_entries
+        self.extra_labels = self.audio_panel.extra_labels
+        self.swap_btn = self.audio_panel.swap_btn
+        self.toggle = self.audio_panel.toggle
+        self.reset_tags_btn = self.audio_panel.reset_tags_btn
+        self.refresh_btn = self.audio_panel.refresh_btn
+        self.details = self.audio_panel.details
+        self.validation_lbl = self.audio_panel.validation_lbl
 
-        self.validation_lbl = ttk.Label(
-            self.details,
-            textvariable=self.validation_var,
-            style="CardErr.TLabel",
-            wraplength=self.px(320),
-        )
-        self.validation_lbl.grid(
-            row=10, column=0, columnspan=2, sticky="w", padx=4, pady=(2, 2)
-        )
-        self.validation_lbl.grid_remove()
-
-        ttk.Label(self.details, textvariable=self.source, style="CardMuted.TLabel").grid(
-            row=11, column=0, columnspan=2, sticky="w", padx=4, pady=(2, 0)
-        )
-        self.details.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
-        if not self.advanced.get():
-            self.details.grid_remove()
-
-        # Row 3: Progress bar + percentage directly in outer grid
+        # Row 4: Progress bar + percentage directly in outer grid
         self.bar = ttk.Progressbar(
             outer, orient="horizontal", mode="indeterminate", maximum=100
         )
-        self.bar.grid(row=3, column=0, sticky="ew", pady=(14, 4))
+        self.bar.grid(row=4, column=0, sticky="ew", pady=(14, 4))
         self.pct_lbl = ttk.Label(
             outer, textvariable=self.pct_var, style="Muted.TLabel", width=5, anchor="e"
         )
-        self.pct_lbl.grid(row=3, column=1, padx=(8, 0), pady=(14, 4))
+        self.pct_lbl.grid(row=4, column=1, padx=(8, 0), pady=(14, 4))
 
-        # Row 4: Status line
+        # Row 5: Status line
         self.info = ttk.Label(
             outer,
             textvariable=self.message,
@@ -651,12 +651,12 @@ class Window:
             wraplength=540,
             justify="left",
         )
-        self.info.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(2, 10))
+        self.info.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(2, 10))
         self.info.bind("<Configure>", self._on_info_configure)
 
-        # Row 5: Bottom action bar
+        # Row 6: Bottom action bar
         bottom = ttk.Frame(outer)
-        bottom.grid(row=5, column=0, columnspan=2, sticky="ew")
+        bottom.grid(row=6, column=0, columnspan=2, sticky="ew")
         ttk.Button(bottom, text="Открыть папку", command=self.open_folder).pack(
             side="left"
         )
@@ -664,17 +664,20 @@ class Window:
             bottom,
             text="Показать файл",
             style="Toolbutton",
-            command=self.reveal_last_file,
+            command=self.reveal_or_open_file,
         )
         self.reveal_btn.pack(side="left", padx=(6, 0))
         self.submit = ttk.Button(
-            bottom, text="Добавить трек", style="Accent.TButton", command=self.add
+            bottom,
+            text="Добавить трек",
+            style="Accent.TButton",
+            command=self.primary_action,
         )
         self.submit.pack(side="right")
         self.cancel_btn = ttk.Button(bottom, text="Отмена", command=self.cancel_job)
         self.cancel_btn.pack(side="right", padx=(0, 8))
 
-        root.bind("<Control-Return>", lambda _e: self.add())
+        root.bind("<Control-Return>", lambda _e: self.primary_action())
         root.bind("<Escape>", lambda _e: self.cancel_job())
         self.entries[0].focus_set()
 
@@ -782,6 +785,8 @@ class Window:
         for btn_style in (
             "TButton",
             "Accent.TButton",
+            "Seg.TButton",
+            "SegActive.TButton",
             "Toolbutton",
             "Icon.Toolbutton",
             "Card.Toolbutton",
@@ -995,6 +1000,60 @@ class Window:
             ],
         )
 
+        st.configure(
+            "Seg.TButton",
+            background=p["card_bg"],
+            foreground=p["muted"],
+            bordercolor=p["card_border"],
+            lightcolor=p["card_border"],
+            darkcolor=p["card_border"],
+            font="SunValleyBodyFont",
+            padding=(12, 6),
+            anchor="center",
+        )
+        st.map(
+            "Seg.TButton",
+            background=[
+                ("disabled", p["btn_dis_bg"]),
+                ("pressed", p["btn_pressed"]),
+                ("active", p["btn_hover"]),
+            ],
+            foreground=[
+                ("disabled", p["btn_dis_fg"]),
+                ("active", p["ink"]),
+            ],
+            bordercolor=[
+                ("focus", p["accent"]),
+                ("active", p["entry_hover"]),
+                ("disabled", p["card_border"]),
+            ],
+        )
+        st.configure(
+            "SegActive.TButton",
+            background=p["accent_bg"],
+            foreground=p["accent_fg"],
+            bordercolor=p["accent_bg"],
+            lightcolor=p["accent_bg"],
+            darkcolor=p["accent_bg"],
+            font="SunValleyBodyStrongFont",
+            padding=(12, 6),
+            anchor="center",
+        )
+        st.map(
+            "SegActive.TButton",
+            background=[
+                ("disabled", p["btn_dis_bg"]),
+                ("pressed", p["accent_pressed"]),
+                ("active", p["accent_hover"]),
+            ],
+            foreground=[("disabled", p["btn_dis_fg"])],
+            bordercolor=[
+                ("disabled", p["card_border"]),
+                ("pressed", p["accent_pressed"]),
+                ("active", p["accent_hover"]),
+            ],
+        )
+
         for style_name, base_bg, pad in [
             ("Toolbutton", p["bg"], (10, 6)),
             ("Icon.Toolbutton", p["bg"], (6, 5)),
@@ -1202,6 +1261,7 @@ class Window:
             )
         except tk.TclError:
             pass
+        self.video_panel.style_popdowns(self.root, p)
         for menu in self.menus:
             try:
                 menu.configure(
@@ -1227,18 +1287,25 @@ class Window:
         req_w = max(self.px(580), self.root.winfo_reqwidth())
         req_h = self.root.winfo_reqheight()
         self.root.minsize(req_w, req_h)
-        cur_w = self.root.winfo_width()
-        target_w = max(req_w, cur_w) if preserve_user_width and cur_w > 1 else req_w
         if self.hidden:
             return
+        try:
+            if self.root.wm_state() == "zoomed":
+                return
+        except tk.TclError:
+            pass
+        cur_w = self.root.winfo_width()
+        cur_h = self.root.winfo_height()
+        target_w = max(req_w, cur_w) if preserve_user_width and cur_w > 1 else req_w
+        target_h = max(req_h, cur_h) if preserve_user_width and cur_h > 1 else req_h
         x = self.root.winfo_x()
         y = self.root.winfo_y()
         screen_w = self.root.winfo_screenwidth()
         right = screen_w - target_w - 20
         if x > right and x < screen_w:
-            self.root.geometry(f"{target_w}x{req_h}+{max(0, right)}+{max(0, y)}")
+            self.root.geometry(f"{target_w}x{target_h}+{max(0, right)}+{max(0, y)}")
         else:
-            self.root.geometry(f"{target_w}x{req_h}")
+            self.root.geometry(f"{target_w}x{target_h}")
 
     def save_settings(self):
         if self.hidden:
@@ -1279,11 +1346,58 @@ class Window:
         self.info.configure(style=style)
 
     def show_advanced(self):
-        if self.advanced.get():
+        if self.media_mode == "audio" and self.advanced.get():
             self.details.grid()
         else:
             self.details.grid_remove()
         self.fit_window(preserve_user_width=False)
+
+    def _on_url_return(self, _event=None):
+        if self.media_mode == "audio":
+            self.entries[1].focus_set()
+        else:
+            self.primary_action()
+
+    def _on_video_prefs_changed(self, quality_code, format_code):
+        self.settings["video_quality"] = quality_code
+        self.settings["video_format"] = format_code
+        self.save_settings()
+
+    def _on_video_selection_changed(self):
+        if self.media_mode == "video":
+            self.update_preview_details()
+            self.state()
+            self.fit_window(preserve_user_width=True)
+
+    def _apply_mode_ui(self, fit=True):
+        is_video = self.media_mode == "video"
+        self.mode_audio_btn.configure(
+            style="Seg.TButton" if is_video else "SegActive.TButton"
+        )
+        self.mode_video_btn.configure(
+            style="SegActive.TButton" if is_video else "Seg.TButton"
+        )
+        if is_video:
+            self.audio_panel.hide()
+            self.video_panel.show()
+        else:
+            self.video_panel.hide()
+            self.audio_panel.show(show_details=bool(self.advanced.get()))
+        if fit:
+            self.fit_window(preserve_user_width=True)
+
+    def set_media_mode(self, mode):
+        if mode not in ("audio", "video") or mode == self.media_mode:
+            return
+        if self.busy and not self.previewing:
+            return
+        self.media_mode = mode
+        self.settings["media_mode"] = mode
+        self.save_settings()
+        self._apply_mode_ui(fit=True)
+        self.update_folder_info()
+        self.update_preview_details()
+        self.state()
 
     def update_dirty_indicators(self):
         for key, caption in (("TITLE", "Название трека"), ("ARTIST", "Исполнитель")):
@@ -1377,6 +1491,18 @@ class Window:
         self.entries[0].focus_set()
 
     def update_folder_info(self):
+        if self.media_mode == "video":
+            cur = str(self.video_dir)
+            self.path.set(cur)
+            values = [cur]
+            for item in self.settings.get("video_recent", []):
+                if item and item not in values and Path(item).is_dir():
+                    values.append(item)
+            self.folder.configure(values=values[:MAX_RECENT])
+            occupied, count = video.video_folder_summary(self.video_dir)
+            self._video_occupied = occupied
+            self.count_var.set(video.format_video_count(count))
+            return
         cur = str(self.library.music)
         self.path.set(cur)
         values = [cur]
@@ -1390,6 +1516,56 @@ class Window:
         self.count_var.set(format_track_count(count))
 
     def update_preview_details(self):
+        if self.media_mode == "video":
+            meta = self.snapshot[1] if self.snapshot else None
+            if self.video:
+                if meta:
+                    parts = [
+                        p
+                        for p in (
+                            (meta.get("title") or "").strip(),
+                            (self.summary or {}).get("duration"),
+                            (self.summary or {}).get("channel"),
+                        )
+                        if p
+                    ]
+                    self.meta_var.set("  ·  ".join(parts) if parts else f"ID {self.video}")
+                elif self.previewing or self.pending:
+                    self.meta_var.set("Загружаю сведения и обложку с YouTube…")
+                elif self.preview_failed:
+                    self.meta_var.set("Не удалось получить сведения с YouTube.")
+                else:
+                    self.meta_var.set(f"Видео YouTube · {self.video}")
+            else:
+                self.meta_var.set(
+                    "Вставьте ссылку — сведения, обложка и доступные качества загрузятся автоматически."
+                )
+
+            res = self.video_panel.current_resolution()
+            if meta and isinstance(res, video.VideoPlan):
+                fname, used_suffix = video.resolve_video_filename(
+                    meta.get("title"),
+                    self.video,
+                    "." + res.candidate.container,
+                    res.tier_tag,
+                    self._video_occupied,
+                )
+                self.file_var.set(f"Файл: {fname}")
+                if used_suffix:
+                    self.dup_var.set(
+                        "Файл с таким именем уже есть — сохранится с суффиксом, без перезаписи."
+                    )
+                    self.dup_lbl.configure(style="CardMuted.TLabel")
+                    self.dup_lbl.grid()
+                else:
+                    self.dup_var.set("")
+                    self.dup_lbl.grid_remove()
+            else:
+                self.file_var.set("")
+                self.dup_var.set("")
+                self.dup_lbl.grid_remove()
+            return
+
         ext = (self.summary or {}).get("ext", ".opus")
         title = self.fields[1].get().strip()
         artist = self.fields[2].get().strip()
@@ -1460,9 +1636,12 @@ class Window:
         self.snapshot = None
         self.summary = None
         self.cover_bytes = None
+        self.preview_failed = False
+        self.video_panel.clear_video()
         self.render_cover()
         self.pending = bool(vid)
         self.update_preview_details()
+        self.state()
         if vid:
             self.lookup_timer = self.root.after(450, self.begin_preview)
 
@@ -1476,8 +1655,10 @@ class Window:
         if self.lookup_timer is not None:
             self.root.after_cancel(self.lookup_timer)
         self.pending = True
+        self.preview_failed = False
         self.snapshot = None
         self.summary = None
+        self.video_panel.clear_video()
         self.begin_preview()
 
     def begin_preview(self):
@@ -1487,7 +1668,12 @@ class Window:
         vid = self.video
         self.pending = False
         self.previewing = True
-        self.message.set("Получаю название, исполнителя, обложку и теги с YouTube…")
+        self.preview_failed = False
+        self.message.set(
+            "Получаю сведения о видео и доступные качества с YouTube…"
+            if self.media_mode == "video"
+            else "Получаю название, исполнителя, обложку и теги с YouTube…"
+        )
         self.set_status_style("normal")
         self.update_preview_details()
 
@@ -1520,23 +1706,36 @@ class Window:
                 "Вставьте ссылку на видео." if not self.video else "Ссылка изменилась."
             )
         if error:
+            self.preview_failed = True
             self.summary = None
             self.cover_bytes = None
+            self.video_panel.clear_video()
             self.render_cover()
             self.update_preview_details()
+            if self.media_mode == "video":
+                return "Не удалось получить сведения. " + error
             return (
                 "Автозаполнение недоступно. " + error + " Можно заполнить поля вручную."
             )
         if snapshot is None:
+            self.preview_failed = False
+            self.video_panel.clear_video()
             self.update_preview_details()
-            return "Получение метаданных отменено."
+            return "Получение сведений отменено."
+        self.preview_failed = False
         self.snapshot = snapshot
         meta = snapshot[1]
         self.summary = engine.preview_summary(meta)
         self.cover_bytes = thumb
         self.render_cover()
         self.fill_tags(engine.suggested_tags(meta))
+        self.video_panel.set_catalog(video.analyze_formats(meta))
         self.update_preview_details()
+        if self.media_mode == "video":
+            res = self.video_panel.current_resolution()
+            if isinstance(res, video.ResolutionConflict):
+                return "Выберите подходящий вариант формата или качества перед скачиванием."
+            return "Сведения получены. Проверьте параметры и нажмите «Скачать видео»."
         if (
             not any(meta.get(k) for k in ("artist", "artists", "creator"))
             and "ARTIST" not in self.dirty
@@ -1776,15 +1975,17 @@ class Window:
 
     def record_recent_dir(self, folder):
         folder_str = str(Path(folder).resolve())
+        recent_key = "video_recent" if self.media_mode == "video" else "recent"
+        dir_key = "video_dir" if self.media_mode == "video" else "last_dir"
         recent = [
             d
-            for d in self.settings.get("recent", [])
+            for d in self.settings.get(recent_key, [])
             if d and d != folder_str and Path(d).is_dir()
         ]
         recent.insert(0, folder_str)
-        self.settings["recent"] = recent[:MAX_RECENT]
+        self.settings[recent_key] = recent[:MAX_RECENT]
         if self.settings.get("remember_dir", True):
-            self.settings["last_dir"] = folder_str
+            self.settings[dir_key] = folder_str
         self.save_settings()
 
     def change(self, path):
@@ -1794,8 +1995,12 @@ class Window:
                 self.message.set("Выбранная папка недоступна.")
                 self.set_status_style("warn")
                 return
-            self.library = engine.Library(p)
-            self.record_recent_dir(self.library.music)
+            if self.media_mode == "video":
+                self.video_dir = p.resolve()
+                self.record_recent_dir(self.video_dir)
+            else:
+                self.library = engine.Library(p)
+                self.record_recent_dir(self.library.music)
             self.update_folder_info()
             self.update_preview_details()
 
@@ -1823,6 +2028,21 @@ class Window:
         except OSError:
             self.open_folder()
 
+    def open_last_video(self):
+        if not self.last_saved_video or not self.last_saved_video.is_file():
+            self.open_folder()
+            return
+        try:
+            os.startfile(str(self.last_saved_video))
+        except OSError:
+            self.open_folder()
+
+    def reveal_or_open_file(self):
+        if self.media_mode == "video":
+            self.open_last_video()
+        else:
+            self.reveal_last_file()
+
     def paste(self):
         try:
             self.fields[0].set(self.root.clipboard_get().strip())
@@ -1830,7 +2050,8 @@ class Window:
             self.message.set("В буфере обмена нет текста.")
             self.set_status_style("warn")
             return
-        self.entries[1].focus_set()
+        if self.media_mode == "audio":
+            self.entries[1].focus_set()
 
     def cancel_job(self):
         if self.busy and self.cancellable and self.cancel_event is not None:
@@ -1853,18 +2074,54 @@ class Window:
                 self.lookup_timer = None
             self.root.destroy()
 
+    def video_button_state(self):
+        if not self.ready:
+            return ("Повторить проверку", not self.busy)
+        if self.busy and self.previewing:
+            return ("Получение сведений…", False)
+        if self.busy:
+            return ("Скачать видео", False)
+        if not self.video:
+            return ("Получить сведения", False)
+        if self.snapshot is None:
+            return ("Повторить запрос" if self.preview_failed else "Получить сведения", True)
+        res = self.video_panel.current_resolution()
+        return ("Скачать видео", isinstance(res, video.VideoPlan))
+
     def state(self):
         locked = self.busy and self.ready and not self.previewing
+        mode_locked = self.busy and not self.previewing
+        self.mode_audio_btn.configure(state="disabled" if mode_locked else "normal")
+        self.mode_video_btn.configure(state="disabled" if mode_locked else "normal")
         self.refresh_btn.configure(
             state="normal" if self.ready and not self.busy else "disabled"
         )
         self.reset_tags_btn.configure(
             state="normal" if (self.dirty and not locked) else "disabled"
         )
-        self.submit.configure(
-            text="Добавить трек" if self.ready or self.busy else "Повторить проверку",
-            state="disabled" if self.busy else "normal",
-        )
+        if self.media_mode == "video":
+            btn_text, btn_enabled = self.video_button_state()
+            self.submit.configure(
+                text=btn_text,
+                state="normal" if btn_enabled else "disabled",
+            )
+            self.reveal_btn.configure(
+                text="Открыть файл",
+                state="normal"
+                if (self.last_saved_video and self.last_saved_video.is_file())
+                else "disabled",
+            )
+        else:
+            self.submit.configure(
+                text="Добавить трек" if self.ready or self.busy else "Повторить проверку",
+                state="disabled" if self.busy else "normal",
+            )
+            self.reveal_btn.configure(
+                text="Показать файл",
+                state="normal"
+                if (self.last_saved and self.last_saved.is_file())
+                else "disabled",
+            )
         self.cancel_btn.configure(
             state="normal"
             if (
@@ -1873,11 +2130,6 @@ class Window:
                 and self.cancel_event is not None
                 and not self.cancel_event.is_set()
             )
-            else "disabled"
-        )
-        self.reveal_btn.configure(
-            state="normal"
-            if (self.last_saved and self.last_saved.is_file())
             else "disabled"
         )
         self.folder.configure(state="disabled" if self.busy else "readonly")
@@ -1898,6 +2150,7 @@ class Window:
             self.toggle,
         ]:
             w.configure(state="disabled" if locked else "normal")
+        self.video_panel.set_locked(locked)
 
     def status(self, text):
         self.q.put(("status", text))
@@ -1907,8 +2160,8 @@ class Window:
 
     def job(self, kind, fn):
         self.busy = True
-        self.cancellable = kind in ("added", "preview")
-        self.determinate = kind == "added"
+        self.cancellable = kind in ("added", "video_done", "preview")
+        self.determinate = kind in ("added", "video_done")
         self.cancel_event = threading.Event() if self.cancellable else None
         if self.determinate:
             self.bar.stop()
@@ -1917,8 +2170,9 @@ class Window:
         self.banner.set(
             {
                 "setup": "Подготовка",
-                "preview": "Читаю теги…",
+                "preview": "Получаю сведения…",
                 "added": "Загрузка…",
+                "video_done": "Загрузка видео…",
                 "restart": "Обновление…",
             }.get(kind, "В работе")
         )
@@ -1928,6 +2182,8 @@ class Window:
         def worker():
             try:
                 self.q.put((kind, fn()))
+            except video.MetadataChanged as e:
+                self.q.put(("video_refresh", (e.snapshot[1].get("id"), e.snapshot, str(e))))
             except engine.Cancelled as e:
                 self.q.put(("cancelled", str(e)))
             except Exception as e:
@@ -1980,6 +2236,53 @@ class Window:
                 updater.stage(rel, self.status)
 
         self.job("restart", run_install)
+
+    def primary_action(self):
+        if self.media_mode == "video":
+            if self.busy:
+                return
+            if not self.ready:
+                self.prepare()
+                return
+            if not self.video:
+                self.message.set("Вставьте ссылку на одно видео YouTube.")
+                self.set_status_style("warn")
+                return
+            if self.snapshot is None:
+                self.refresh_preview()
+                return
+            self.download_video_job()
+        else:
+            self.add()
+
+    def download_video_job(self):
+        if self.busy or not self.ready or not self.video or self.snapshot is None:
+            return
+        plan = self.video_panel.current_resolution()
+        if not isinstance(plan, video.VideoPlan):
+            self.message.set("Выберите подходящий вариант формата или качества перед скачиванием.")
+            self.set_status_style("warn")
+            return
+        vid = self.video
+        target_dir = self.video_dir
+        snapshot = self.snapshot
+        eff_q, eff_f = self.video_panel.effective_prefs()
+        self.set_status_style("normal")
+
+        def run_video():
+            return video.download_video(
+                vid,
+                plan,
+                target_dir,
+                self.status,
+                snapshot=snapshot,
+                quality_pref=eff_q,
+                format_pref=eff_f,
+                progress=self.progress,
+                cancel=self.cancel_event,
+            )
+
+        self.job("video_done", run_video)
 
     def add(self):
         if self.busy:
@@ -2079,6 +2382,38 @@ class Window:
                     text += "\nЗакройте tracks.csv для обновления таблицы."
                 status_kind = "ok"
                 self.entries[0].focus_set()
+            elif kind == "video_done":
+                self.last_saved_video = Path(value["path"])
+                self.update_folder_info()
+                self.update_preview_details()
+                has_audio_step = bool(value.get("has_audio")) and not bool(
+                    value.get("is_muxed")
+                )
+                stage_line = video.format_stage_line("done", has_audio_step=has_audio_step)
+                size_txt = video.format_size(value.get("size"))
+                details = [
+                    value["container"].upper(),
+                    f"{value['width']} × {value['height']}",
+                ]
+                if value.get("fps"):
+                    details.append(f"{value['fps']} кадр/с")
+                if value.get("is_hdr"):
+                    details.append("HDR")
+                if not value.get("has_audio"):
+                    details.append("Без звука")
+                if size_txt:
+                    details.append(size_txt)
+                text = f"{stage_line}\nСохранено · {value['file']}  ({' · '.join(details)})"
+                status_kind = "ok"
+            elif kind == "video_refresh":
+                vid, fresh_snap, msg = value
+                if vid == self.video and fresh_snap is not None:
+                    self.snapshot = fresh_snap
+                    self.summary = engine.preview_summary(fresh_snap[1])
+                    self.video_panel.set_catalog(video.analyze_formats(fresh_snap[1]))
+                    self.update_preview_details()
+                text = msg
+                status_kind = "warn"
             elif kind == "cancelled":
                 text = value
                 status_kind = "warn"
@@ -2111,8 +2446,37 @@ def load_settings():
         settings["mode"] = DEFAULTS["mode"]
     if settings.get("theme") not in THEMES:
         settings["theme"] = DEFAULTS["theme"]
+    if not isinstance(settings.get("last_dir"), str) or "\x00" in settings["last_dir"]:
+        settings["last_dir"] = ""
     if not isinstance(settings.get("recent"), list):
         settings["recent"] = []
+    else:
+        settings["recent"] = [
+            x for x in settings["recent"] if isinstance(x, str) and x and "\x00" not in x
+        ]
+    if settings.get("media_mode") not in ("audio", "video"):
+        settings["media_mode"] = DEFAULTS["media_mode"]
+    if not isinstance(settings.get("video_dir"), str) or "\x00" in settings["video_dir"]:
+        settings["video_dir"] = ""
+    if not isinstance(settings.get("video_recent"), list):
+        settings["video_recent"] = []
+    else:
+        settings["video_recent"] = [
+            x
+            for x in settings["video_recent"]
+            if isinstance(x, str) and x and "\x00" not in x
+        ]
+    vq = settings.get("video_quality")
+    if not (
+        isinstance(vq, str)
+        and (
+            vq in (video.QUALITY_UP_TO_1080, video.QUALITY_MAX)
+            or re.fullmatch(r"tier:[1-9][0-9]{1,4}", vq)
+        )
+    ):
+        settings["video_quality"] = DEFAULTS["video_quality"]
+    if settings.get("video_format") not in (video.FORMAT_MP4, video.FORMAT_MKV):
+        settings["video_format"] = DEFAULTS["video_format"]
     return settings
 
 
@@ -2171,7 +2535,12 @@ def main():
         target_dir = ROOT
     lib = engine.Library(target_dir)
     if not args.track and not args.diagnose:
-        Window(lib, settings, default_dir=args.directory or ROOT)
+        Window(
+            lib,
+            settings,
+            default_dir=args.directory or ROOT,
+            video_dir=args.directory,
+        )
         return 0
     try:
         with engine.lock(DATA):
