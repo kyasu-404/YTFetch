@@ -1,10 +1,15 @@
 """Анализ видеопотоков YouTube, выбор качества/формата без перекодирования и безопасное именование."""
 
+import contextlib
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
+import time
 import unicodedata
+import uuid
 
 import engine
 
@@ -560,3 +565,306 @@ def resolve_video_filename(title, vid, ext, tier_tag, occupied):
         if cand.casefold() not in occ:
             return cand, True
         n += 1
+
+
+class MetadataChanged(engine.Problem):
+    """Поднимается, если после обновления устаревшего снимка (>300 с) параметры потока изменились."""
+
+    def __init__(self, snapshot, message):
+        super().__init__(message)
+        self.snapshot = snapshot
+
+
+STAGE_ORDER = ("video", "audio", "merge", "done")
+STAGE_LABELS = {
+    "video": "Загрузка видео",
+    "audio": "Загрузка звука",
+    "merge": "Объединение",
+    "done": "Готово",
+}
+
+
+def format_stage_line(active_stage, *, has_audio_step=True):
+    """Форматирует цепочку этапов: Загрузка видео → Загрузка звука → Объединение → Готово."""
+    steps = [s for s in STAGE_ORDER if has_audio_step or s != "audio"]
+    try:
+        idx = steps.index(active_stage)
+    except ValueError:
+        idx = -1
+    out = []
+    for i, key in enumerate(steps):
+        label = STAGE_LABELS[key]
+        if active_stage == "done":
+            out.append(f"✓ {label}" if key != "done" else label)
+        elif i < idx:
+            out.append(f"✓ {label}")
+        elif i == idx:
+            out.append(f"● {label}")
+        else:
+            out.append(label)
+    return " → ".join(out)
+
+
+def _candidate_signature(cand):
+    return (
+        cand.video_format_id,
+        cand.audio_format_id,
+        cand.width,
+        cand.height,
+        cand.fps,
+        cand.is_hdr,
+        cand.has_audio,
+        cand.container,
+    )
+
+
+def _download_single_stream(vid, fid, dest_dir, pct_start, pct_span, *, progress=None, cancel=None):
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    template = str(dest_dir).replace("%", "%%") + "/stream.%(ext)s"
+    url = "https://www.youtube.com/watch?v=" + vid
+
+    def on_line(line):
+        pct = engine.parse_yt_progress(line)
+        if pct is not None and progress:
+            progress(pct_start + int(round(pct * pct_span)))
+
+    engine.yt(
+        [
+            "--no-simulate",
+            "--continue",
+            "--part",
+            "--no-overwrites",
+            "--fixup",
+            "never",
+            "-f",
+            fid,
+            "-o",
+            template,
+        ],
+        url,
+        timeout=3600,
+        cancel=cancel,
+        on_line=on_line if progress else None,
+        show_progress=bool(progress),
+    )
+    files = [
+        p
+        for p in dest_dir.iterdir()
+        if p.is_file() and not p.name.endswith(".part") and p.stat().st_size > 0
+    ]
+    engine.need(bool(files), "Не удалось получить поток целиком.")
+    return max(files, key=lambda p: p.stat().st_size)
+
+
+def mux_video(video_path, audio_path, output_path, candidate, *, cancel=None):
+    """Упаковывает или объединяет видео и звук без перекодирования (-c copy)."""
+    args = ["-i", video_path]
+    if audio_path is not None:
+        args += ["-i", audio_path, "-map", "0:v:0", "-map", "1:a:0"]
+    elif candidate.is_muxed and candidate.has_audio:
+        args += ["-map", "0:v:0", "-map", "0:a:0"]
+    else:
+        args += ["-map", "0:v:0"]
+    args += ["-c", "copy"]
+    if candidate.container == FORMAT_MP4:
+        args += ["-movflags", "+faststart"]
+    args += ["-n", output_path]
+    engine.ff(*args, timeout=1800, cancel=cancel)
+
+
+def verify_video_file(path, candidate, expected_duration, *, cancel=None):
+    """Базовая проверка итогового контейнера через ffprobe (кодеки, дорожки, размеры, длительность)."""
+    probe = engine.info(path, cancel=cancel)
+    streams = probe.get("streams") or []
+    vstreams = [
+        s
+        for s in streams
+        if s.get("codec_type") == "video"
+        and not s.get("disposition", {}).get("attached_pic")
+    ]
+    astreams = [s for s in streams if s.get("codec_type") == "audio"]
+    engine.need(len(vstreams) == 1, "В итоговом файле ожидалась одна видеодорожка.")
+    expected_audio = 1 if candidate.has_audio else 0
+    engine.need(
+        len(astreams) == expected_audio,
+        "Число аудиодорожек в итоговом файле не соответствует выбранным параметрам.",
+    )
+    vs = vstreams[0]
+    if candidate.vcodec != "other":
+        engine.need(
+            _vcodec_family(vs.get("codec_name")) == candidate.vcodec,
+            "Видеокодек итогового файла не соответствует выбранному потоку.",
+        )
+    if candidate.has_audio and candidate.acodec and candidate.acodec != "other":
+        engine.need(
+            _acodec_family(astreams[0].get("codec_name")) == candidate.acodec,
+            "Аудиокодек итогового файла не соответствует выбранному потоку.",
+        )
+    pw = vs.get("width")
+    ph = vs.get("height")
+    if isinstance(pw, (int, float)) and isinstance(ph, (int, float)) and pw > 0 and ph > 0:
+        engine.need(
+            (int(pw), int(ph)) == (candidate.width, candidate.height),
+            "Разрешение итогового видео не соответствует выбранному потоку.",
+        )
+    if expected_duration and expected_duration > 0:
+        raw_dur = probe.get("format", {}).get("duration") or vs.get("duration")
+        try:
+            actual_dur = float(raw_dur)
+        except (TypeError, ValueError):
+            actual_dur = 0.0
+        if actual_dur > 0:
+            tol = max(3.0, expected_duration * 0.02)
+            engine.need(
+                abs(actual_dur - expected_duration) <= tol,
+                "Длительность итогового видео не совпадает с роликом.",
+            )
+    return probe
+
+
+def download_video(
+    vid,
+    plan,
+    target_dir,
+    status,
+    *,
+    snapshot=None,
+    quality_pref=QUALITY_UP_TO_1080,
+    format_pref=FORMAT_MP4,
+    progress=None,
+    stage=None,
+    cancel=None,
+):
+    """Скачивает видео и звук, объединяет без перекодирования, проверяет ffprobe и публикует с SHA-256."""
+    engine.check_cancel(cancel)
+    target_dir = Path(target_dir).resolve()
+    engine.need(target_dir.is_dir(), "Папка сохранения недоступна: " + str(target_dir))
+    cand = plan.candidate
+    has_audio_step = cand.has_audio and not cand.is_muxed
+    work = engine.DATA / "cache" / "video" / vid / uuid.uuid4().hex
+    cache_root = (engine.DATA / "cache" / "video").resolve()
+
+    def notify_stage(key):
+        if stage:
+            stage(key)
+        status(format_stage_line(key, has_audio_step=has_audio_step))
+
+    try:
+        with engine.runtime.server(status, cancel=cancel):
+            engine.check_cancel(cancel)
+            if (
+                snapshot
+                and snapshot[1].get("id") == vid
+                and time.monotonic() - snapshot[0] < 300
+            ):
+                meta = snapshot[1]
+            else:
+                status("Обновляю список доступных потоков…")
+                meta = engine.read_metadata(vid, cancel=cancel)
+                fresh = (time.monotonic(), meta)
+                refreshed_catalog = analyze_formats(meta)
+                refreshed = resolve_selection(refreshed_catalog, quality_pref, format_pref)
+                if not isinstance(refreshed, VideoPlan) or _candidate_signature(
+                    refreshed.candidate
+                ) != _candidate_signature(cand):
+                    raise MetadataChanged(
+                        fresh,
+                        "Список доступных форматов обновился. Проверьте параметры и подтвердите скачивание.",
+                    )
+
+            title = str(meta.get("title") or "").strip()
+            raw_dur = meta.get("duration")
+            duration = float(raw_dur) if isinstance(raw_dur, (int, float)) and raw_dur > 0 else None
+
+            # Этап 1: Загрузка видео
+            notify_stage("video")
+            if progress:
+                progress(2)
+            v_span = 63 if has_audio_step else 83
+            v_file = _download_single_stream(
+                vid,
+                cand.video_format_id,
+                work / "v",
+                2,
+                v_span,
+                progress=progress,
+                cancel=cancel,
+            )
+
+            # Этап 2: Загрузка звука (если раздельный поток)
+            a_file = None
+            if has_audio_step:
+                notify_stage("audio")
+                if progress:
+                    progress(65)
+                a_file = _download_single_stream(
+                    vid,
+                    cand.audio_format_id,
+                    work / "a",
+                    65,
+                    20,
+                    progress=progress,
+                    cancel=cancel,
+                )
+
+            # Этап 3: Объединение без перекодирования
+            notify_stage("merge")
+            if progress:
+                progress(85)
+            staged = work / ("output." + cand.container)
+            mux_video(v_file, a_file, staged, cand, cancel=cancel)
+            if progress:
+                progress(92)
+
+            # Базовая проверка ffprobe и прерываемый расчёт SHA-256
+            verify_video_file(staged, cand, duration, cancel=cancel)
+            checksum = engine.digest(staged, cancel=cancel)
+            if progress:
+                progress(95)
+
+            # Публикация под блокировкой с перепроверкой свободного имени
+            lock_key = hashlib.sha256(
+                os.fsencode(os.path.normcase(str(target_dir)))
+            ).hexdigest()[:24]
+            ext = "." + cand.container
+            with engine.lock(engine.DATA / "video_locks" / lock_key):
+                occupied, _ = video_folder_summary(target_dir)
+                final_name, _ = resolve_video_filename(
+                    title, vid, ext, plan.tier_tag, occupied
+                )
+                end = target_dir / final_name
+                engine.publish(
+                    staged, end, checksum, prefix=".video-", cancel=cancel
+                )
+
+            # После атомарного rename файл считается сохранённым
+            notify_stage("done")
+            if progress:
+                progress(100)
+            return {
+                "file": end.name,
+                "path": str(end),
+                "container": cand.container,
+                "width": cand.width,
+                "height": cand.height,
+                "fps": cand.fps,
+                "is_hdr": cand.is_hdr,
+                "has_audio": cand.has_audio,
+                "size": end.stat().st_size,
+                "sha256": checksum,
+            }
+    except engine.Problem:
+        engine.check_cancel(cancel)
+        raise
+    finally:
+        with contextlib.suppress(OSError):
+            if work.exists() and work.resolve().is_relative_to(cache_root):
+                shutil.rmtree(work, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            vid_dir = work.parent
+            if (
+                vid_dir.is_dir()
+                and vid_dir.resolve().is_relative_to(cache_root)
+                and not any(vid_dir.iterdir())
+            ):
+                vid_dir.rmdir()

@@ -523,3 +523,308 @@ class TestVideoSelection(unittest.TestCase):
 
         res_name, _ = video.resolve_video_filename("CON", "0123456789a", ".mp4", "1080p", set())
         self.assertEqual(res_name, "_CON.mp4")
+
+
+class TestVideoPipeline(unittest.TestCase):
+    def _sample_meta(self, *, duration=10):
+        return {
+            "id": "0123456789a",
+            "title": "Demo Video",
+            "duration": duration,
+            "formats": [
+                {
+                    "format_id": "299",
+                    "vcodec": "avc1.64002a",
+                    "acodec": "none",
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 60,
+                    "ext": "mp4",
+                    "filesize": 10 * 1024 * 1024,
+                },
+                {
+                    "format_id": "140",
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.2",
+                    "ext": "m4a",
+                    "abr": 128,
+                    "filesize": 1024 * 1024,
+                },
+            ],
+        }
+
+    def test_download_video_stages_progress_and_cleanup(self):
+        import contextlib
+        import time
+        import video
+
+        meta = self._sample_meta()
+        cat = video.analyze_formats(meta)
+        plan = video.resolve_selection(cat, video.QUALITY_UP_TO_1080, video.FORMAT_MP4)
+        stages = []
+        pcts = []
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache_data = root / "data"
+            target_dir = root / "videos"
+            target_dir.mkdir()
+
+            def fake_yt(params, url, timeout=600, *, cancel=None, on_line=None, show_progress=False):
+                fid = params[params.index("-f") + 1]
+                out_tpl = params[params.index("-o") + 1]
+                out_path = Path(out_tpl.replace("%%", "%").replace("%(ext)s", "mp4" if fid == "299" else "m4a"))
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"stream-" + fid.encode())
+                if on_line:
+                    on_line("YTFETCH_PCT:50:100:100:50%")
+                    on_line("YTFETCH_PCT:100:100:100:100%")
+                return b""
+
+            def fake_ff(*args, timeout=600, cancel=None):
+                Path(args[-1]).write_bytes(b"muxed-mp4-bytes")
+                return b""
+
+            probe_ok = {
+                "format": {"duration": "10.0"},
+                "streams": [
+                    {"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080},
+                    {"codec_type": "audio", "codec_name": "aac"},
+                ],
+            }
+
+            with (
+                patch.object(e, "DATA", cache_data),
+                patch.object(e.runtime, "server", side_effect=lambda *a, **kw: contextlib.nullcontext()),
+                patch.object(e, "yt", side_effect=fake_yt),
+                patch.object(e, "ff", side_effect=fake_ff),
+                patch.object(e, "info", return_value=probe_ok),
+            ):
+                res = video.download_video(
+                    "0123456789a",
+                    plan,
+                    target_dir,
+                    lambda _s: None,
+                    snapshot=(time.monotonic(), meta),
+                    progress=pcts.append,
+                    stage=stages.append,
+                )
+            self.assertEqual(stages, ["video", "audio", "merge", "done"])
+            self.assertEqual(pcts[-1], 100)
+            self.assertTrue((target_dir / "Demo Video.mp4").is_file())
+            self.assertEqual(res["file"], "Demo Video.mp4")
+            self.assertFalse((cache_data / "cache" / "video" / "0123456789a").exists())
+
+    def test_download_video_stale_snapshot_raises_metadata_changed(self):
+        import contextlib
+        import time
+        import video
+
+        meta = self._sample_meta()
+        cat = video.analyze_formats(meta)
+        plan = video.resolve_selection(cat, video.QUALITY_UP_TO_1080, video.FORMAT_MP4)
+        changed_meta = {
+            "id": "0123456789a",
+            "title": "Demo Video",
+            "duration": 10,
+            "formats": [
+                {
+                    "format_id": "248",
+                    "vcodec": "vp9",
+                    "acodec": "none",
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 30,
+                    "ext": "webm",
+                },
+                {
+                    "format_id": "251",
+                    "vcodec": "none",
+                    "acodec": "opus",
+                    "ext": "webm",
+                    "abr": 160,
+                },
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            target_dir = Path(td)
+            with (
+                patch.object(e.runtime, "server", side_effect=lambda *a, **kw: contextlib.nullcontext()),
+                patch.object(e, "read_metadata", return_value=changed_meta),
+                patch.object(e, "yt") as yt_mock,
+            ):
+                with self.assertRaises(video.MetadataChanged) as ctx:
+                    video.download_video(
+                        "0123456789a",
+                        plan,
+                        target_dir,
+                        lambda _s: None,
+                        snapshot=(time.monotonic() - 400, meta),
+                        quality_pref=video.QUALITY_UP_TO_1080,
+                        format_pref=video.FORMAT_MP4,
+                    )
+            self.assertEqual(ctx.exception.snapshot[1], changed_meta)
+            yt_mock.assert_not_called()
+
+    def test_download_video_re_resolves_filename_collision_under_lock(self):
+        import contextlib
+        import time
+        import video
+
+        meta = self._sample_meta()
+        cat = video.analyze_formats(meta)
+        plan = video.resolve_selection(cat, video.QUALITY_UP_TO_1080, video.FORMAT_MP4)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache_data = root / "data"
+            target_dir = root / "videos"
+            target_dir.mkdir()
+
+            def fake_yt(params, url, timeout=600, *, cancel=None, on_line=None, show_progress=False):
+                fid = params[params.index("-f") + 1]
+                out_tpl = params[params.index("-o") + 1]
+                out_path = Path(out_tpl.replace("%%", "%").replace("%(ext)s", "mp4" if fid == "299" else "m4a"))
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"stream")
+                return b""
+
+            def fake_ff(*args, timeout=600, cancel=None):
+                # Файл появляется в целевой папке прямо во время загрузки!
+                (target_dir / "Demo Video.mp4").write_bytes(b"existing-user-file")
+                Path(args[-1]).write_bytes(b"new-video-bytes")
+                return b""
+
+            probe_ok = {
+                "format": {"duration": "10.0"},
+                "streams": [
+                    {"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080},
+                    {"codec_type": "audio", "codec_name": "aac"},
+                ],
+            }
+
+            with (
+                patch.object(e, "DATA", cache_data),
+                patch.object(e.runtime, "server", side_effect=lambda *a, **kw: contextlib.nullcontext()),
+                patch.object(e, "yt", side_effect=fake_yt),
+                patch.object(e, "ff", side_effect=fake_ff),
+                patch.object(e, "info", return_value=probe_ok),
+            ):
+                res = video.download_video(
+                    "0123456789a",
+                    plan,
+                    target_dir,
+                    lambda _s: None,
+                    snapshot=(time.monotonic(), meta),
+                )
+            self.assertEqual((target_dir / "Demo Video.mp4").read_bytes(), b"existing-user-file")
+            self.assertEqual(res["file"], "Demo Video (1080p).mp4")
+            self.assertEqual((target_dir / "Demo Video (1080p).mp4").read_bytes(), b"new-video-bytes")
+
+    def test_download_video_cancel_cleans_staging(self):
+        import contextlib
+        import time
+        import video
+
+        meta = self._sample_meta()
+        cat = video.analyze_formats(meta)
+        plan = video.resolve_selection(cat, video.QUALITY_UP_TO_1080, video.FORMAT_MP4)
+        cancel = threading.Event()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache_data = root / "data"
+            target_dir = root / "videos"
+            target_dir.mkdir()
+
+            def fake_yt(params, url, timeout=600, *, cancel=None, on_line=None, show_progress=False):
+                fid = params[params.index("-f") + 1]
+                if fid == "140":
+                    cancel.set()
+                    e.check_cancel(cancel)
+                out_tpl = params[params.index("-o") + 1]
+                out_path = Path(out_tpl.replace("%%", "%").replace("%(ext)s", "mp4"))
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"video-only")
+                return b""
+
+            with (
+                patch.object(e, "DATA", cache_data),
+                patch.object(e.runtime, "server", side_effect=lambda *a, **kw: contextlib.nullcontext()),
+                patch.object(e, "yt", side_effect=fake_yt),
+            ):
+                with self.assertRaises(e.Cancelled):
+                    video.download_video(
+                        "0123456789a",
+                        plan,
+                        target_dir,
+                        lambda _s: None,
+                        snapshot=(time.monotonic(), meta),
+                        cancel=cancel,
+                    )
+            self.assertEqual(list(target_dir.iterdir()), [])
+            self.assertFalse((cache_data / "cache" / "video" / "0123456789a").exists())
+
+    def test_verify_video_file_checks_audio_count_codec_and_dimensions(self):
+        import video
+
+        cand_sound = video.StreamCandidate(
+            "299", "140", 1920, 1080, 1080, 60, "h264", "aac", False, False, True, None, "mp4"
+        )
+        cand_silent = video.StreamCandidate(
+            "299", None, 1920, 1080, 1080, 60, "h264", None, False, False, False, None, "mp4"
+        )
+        probe_1v1a = {
+            "format": {"duration": "10.0"},
+            "streams": [
+                {"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080},
+                {"codec_type": "audio", "codec_name": "aac"},
+            ],
+        }
+        probe_1v0a = {
+            "format": {"duration": "10.0"},
+            "streams": [
+                {"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080},
+            ],
+        }
+        with patch.object(e, "info", return_value=probe_1v1a):
+            video.verify_video_file(Path("x.mp4"), cand_sound, 10.0)
+            with self.assertRaises(e.Problem):
+                video.verify_video_file(Path("x.mp4"), cand_silent, 10.0)
+        with patch.object(e, "info", return_value=probe_1v0a):
+            video.verify_video_file(Path("x.mp4"), cand_silent, 10.0)
+            with self.assertRaises(e.Problem):
+                video.verify_video_file(Path("x.mp4"), cand_sound, 10.0)
+
+    def test_real_ffmpeg_mux_and_verify_mp4_and_mkv(self):
+        import shutil
+        import video
+
+        ffmpeg = shutil.which("ffmpeg")
+        ffprobe = shutil.which("ffprobe")
+        if not ffmpeg or not ffprobe:
+            self.skipTest("ffmpeg/ffprobe not in PATH")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with patch.dict(e.runtime.paths, {"ffmpeg": Path(ffmpeg), "ffprobe": Path(ffprobe)}):
+                # MP4: H.264 + AAC
+                v_mp4 = root / "v.mp4"
+                a_m4a = root / "a.m4a"
+                out_mp4 = root / "out.mp4"
+                e.ff("-f", "lavfi", "-i", "color=c=blue:s=320x240:r=24:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-n", v_mp4)
+                e.ff("-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "aac", "-n", a_m4a)
+                cand_mp4 = video.StreamCandidate("1", "2", 320, 240, 240, 24, "h264", "aac", False, False, True, None, "mp4")
+                video.mux_video(v_mp4, a_m4a, out_mp4, cand_mp4)
+                video.verify_video_file(out_mp4, cand_mp4, 1.0)
+
+                # MKV: VP9 + Opus (или fallback на H.264+Opus если libvpx-vp9 нет)
+                v_mkv = root / "v_mkv.mkv"
+                a_opus = root / "a.opus"
+                out_mkv = root / "out.mkv"
+                e.ff("-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "libopus", "-n", a_opus)
+                cand_mkv = video.StreamCandidate("1", "3", 320, 240, 240, 24, "h264", "opus", False, False, True, None, "mkv")
+                video.mux_video(v_mp4, a_opus, out_mkv, cand_mkv)
+                video.verify_video_file(out_mkv, cand_mkv, 1.0)
+                self.assertTrue(out_mp4.is_file() and out_mkv.is_file())
