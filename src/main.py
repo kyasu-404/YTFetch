@@ -222,7 +222,7 @@ class Window:
         self.root.withdraw()
         self.hidden = hidden
         self.root.title("YTFetch")
-        self.root.resizable(True, False)
+        self.root.resizable(True, True)
         self.root.iconbitmap(str(Path(__file__).with_name("app.ico")))
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.settings = settings
@@ -327,11 +327,12 @@ class Window:
         except tk.TclError:
             pass
         self.build_ui()
-        self.apply_theme()
         self._apply_mode_ui(fit=False)
+        self.apply_theme()
         self.update_folder_info()
         self.update_preview_details()
         self.state()
+        self.fit_window(preserve_user_width=False)
 
         if hidden:
             self.toggle.invoke()
@@ -466,6 +467,7 @@ class Window:
         outer = ttk.Frame(root, padding=(16, 12, 16, 14))
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(3, weight=1)
 
         # Row 0: Header
         top = ttk.Frame(outer)
@@ -535,6 +537,7 @@ class Window:
         body = ttk.Frame(outer)
         body.grid(row=3, column=0, columnspan=2, sticky="nsew")
         body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
 
         card = ttk.Frame(body, style="Card.TFrame", padding=(16, 12))
         card.grid(row=0, column=0, sticky="nsew")
@@ -1284,18 +1287,25 @@ class Window:
         req_w = max(self.px(580), self.root.winfo_reqwidth())
         req_h = self.root.winfo_reqheight()
         self.root.minsize(req_w, req_h)
-        cur_w = self.root.winfo_width()
-        target_w = max(req_w, cur_w) if preserve_user_width and cur_w > 1 else req_w
         if self.hidden:
             return
+        try:
+            if self.root.wm_state() == "zoomed":
+                return
+        except tk.TclError:
+            pass
+        cur_w = self.root.winfo_width()
+        cur_h = self.root.winfo_height()
+        target_w = max(req_w, cur_w) if preserve_user_width and cur_w > 1 else req_w
+        target_h = max(req_h, cur_h) if preserve_user_width and cur_h > 1 else req_h
         x = self.root.winfo_x()
         y = self.root.winfo_y()
         screen_w = self.root.winfo_screenwidth()
         right = screen_w - target_w - 20
         if x > right and x < screen_w:
-            self.root.geometry(f"{target_w}x{req_h}+{max(0, right)}+{max(0, y)}")
+            self.root.geometry(f"{target_w}x{target_h}+{max(0, right)}+{max(0, y)}")
         else:
-            self.root.geometry(f"{target_w}x{req_h}")
+            self.root.geometry(f"{target_w}x{target_h}")
 
     def save_settings(self):
         if self.hidden:

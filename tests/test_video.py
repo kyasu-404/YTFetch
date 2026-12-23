@@ -1200,6 +1200,40 @@ class TestVideoGUI(unittest.TestCase):
                 self.assertIn("Объединение", win.message.get())
                 self.assertIn("Готово", win.message.get())
 
+    def test_initial_window_geometry_fits_active_panel_and_allows_vertical_resize(self):
+        import main
+
+        recorded_geoms = []
+        orig_geom = main.tk.Tk.geometry
+
+        def spy_geom(self_tk, newGeometry=None):
+            if newGeometry is not None:
+                recorded_geoms.append(newGeometry)
+            return orig_geom(self_tk, newGeometry)
+
+        with (
+            patch.object(main.tk.Tk, "geometry", spy_geom),
+            patch.object(main.Window, "prepare"),
+            patch.object(main.tk.Tk, "mainloop"),
+            patch.object(main.tk.Tk, "deiconify"),
+            patch.object(main.tk.Tk, "after"),
+        ):
+            win = self._make_window({"media_mode": "audio"})
+            win.root.update_idletasks()
+            self.assertEqual(win.root.resizable(), (True, True))
+            min_w, min_h = win.root.minsize()
+            req_h = win.root.winfo_reqheight()
+            self.assertGreaterEqual(min_h, req_h)
+            self.assertTrue(recorded_geoms)
+            last_h = int(recorded_geoms[-1].split("+")[0].split("x")[1])
+            self.assertGreaterEqual(last_h, req_h)
+
+            # Maximized ("zoomed") window must not be shrunk by fit_window()
+            before_count = len(recorded_geoms)
+            with patch.object(win.root, "wm_state", return_value="zoomed"):
+                win.fit_window(preserve_user_width=True)
+            self.assertEqual(len(recorded_geoms), before_count)
+
     def test_smoke_test_covers_both_themes_and_both_modes(self):
         import main
 
