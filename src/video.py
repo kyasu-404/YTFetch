@@ -203,11 +203,17 @@ def analyze_formats(meta):
 
     video_entries = []
     has_muxed_audio = False
+    has_other_audio_only = False
     for f in formats:
         if not isinstance(f, dict) or f.get("has_drm"):
             continue
         vcodec = f.get("vcodec")
-        if not isinstance(vcodec, str) or not vcodec or vcodec == "none":
+        acodec = f.get("acodec")
+        if vcodec in (None, "", "none"):
+            if isinstance(acodec, str) and acodec and acodec != "none":
+                has_other_audio_only = True
+            continue
+        if not isinstance(vcodec, str):
             continue
         if (f.get("ext") or "").lower() == "mhtml":
             continue
@@ -218,16 +224,19 @@ def analyze_formats(meta):
         h = f.get("height")
         if not (isinstance(w, (int, float)) and isinstance(h, (int, float)) and w > 0 and h > 0):
             continue
-        acodec = f.get("acodec")
         is_muxed = isinstance(acodec, str) and bool(acodec) and acodec != "none"
         if is_muxed:
             has_muxed_audio = True
         video_entries.append((f, is_muxed))
 
     if not video_entries:
-        return VideoCatalog(vid, title, duration, False, bool(best_mkv_audio), ())
+        return VideoCatalog(
+            vid, title, duration, False, bool(best_mkv_audio or has_other_audio_only), ()
+        )
 
-    has_any_audio = bool(best_mkv_audio or best_mp4_audio or has_muxed_audio)
+    has_any_audio = bool(
+        best_mkv_audio or best_mp4_audio or has_muxed_audio or has_other_audio_only
+    )
 
     grouped = {}
     for f, is_muxed in video_entries:
@@ -849,7 +858,9 @@ def download_video(
                 "height": cand.height,
                 "fps": cand.fps,
                 "is_hdr": cand.is_hdr,
+                "is_muxed": cand.is_muxed,
                 "has_audio": cand.has_audio,
+                "has_audio_step": has_audio_step,
                 "size": end.stat().st_size,
                 "sha256": checksum,
             }

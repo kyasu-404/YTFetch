@@ -104,10 +104,6 @@ class TestEnginePrimitives(unittest.TestCase):
         self.assertIn("Выбранный поток недоступен", str(ctx.exception))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestVideoSelection(unittest.TestCase):
     def _meta(self, formats, *, vid="0123456789a", title="Sample Video", duration=120):
         return {
@@ -475,6 +471,34 @@ class TestVideoSelection(unittest.TestCase):
         self.assertIsInstance(res, video.ResolutionConflict)
         self.assertEqual(res.reason, "mp4_incompatible")
         self.assertEqual([c.label for c in res.choices], ["MKV в 1080p"])
+
+    def test_non_opus_aac_audio_not_falsely_treated_as_silent(self):
+        import video
+
+        vorbis_meta = self._meta(
+            [
+                {
+                    "format_id": "137",
+                    "vcodec": "avc1.640028",
+                    "acodec": "none",
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 30,
+                    "ext": "mp4",
+                },
+                {
+                    "format_id": "171",
+                    "vcodec": "none",
+                    "acodec": "vorbis",
+                    "ext": "webm",
+                    "abr": 128,
+                },
+            ]
+        )
+        cat = video.analyze_formats(vorbis_meta)
+        self.assertTrue(cat.has_any_audio)
+        self.assertEqual(cat.tiers, ())
+        self.assertIsNone(video.resolve_selection(cat, video.QUALITY_UP_TO_1080, video.FORMAT_MP4))
 
     def test_summary_line_omits_unknown_size_and_fps(self):
         import video
@@ -898,7 +922,10 @@ class TestVideoGUI(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg_path = Path(td) / "settings.json"
             cfg_path.write_text(
-                '{"media_mode":"invalid","video_quality":"bad","video_format":"avi","video_recent":"nope"}',
+                '{"media_mode":"invalid","video_quality":"bad","video_format":"avi",'
+                '"video_dir":"C:\\\\bad\\u0000dir","last_dir":"C:\\\\bad\\u0000music",'
+                '"video_recent":[123, null, "C:\\\\good", "bad\\u0000path"],'
+                '"recent":[42, "C:\\\\music"]}',
                 encoding="utf-8",
             )
             with patch.object(main, "SETTINGS", cfg_path):
@@ -906,7 +933,10 @@ class TestVideoGUI(unittest.TestCase):
             self.assertEqual(loaded["media_mode"], "audio")
             self.assertEqual(loaded["video_quality"], "up_to_1080p")
             self.assertEqual(loaded["video_format"], "mp4")
-            self.assertEqual(loaded["video_recent"], [])
+            self.assertEqual(loaded["video_dir"], "")
+            self.assertEqual(loaded["last_dir"], "")
+            self.assertEqual(loaded["video_recent"], ["C:\\good"])
+            self.assertEqual(loaded["recent"], ["C:\\music"])
 
     def test_mode_switch_preserves_url_snapshot_cover_and_audio_edits(self):
         import main
@@ -1092,6 +1122,84 @@ class TestVideoGUI(unittest.TestCase):
             self.assertEqual(str(win.submit.cget("state")), "disabled")
             self.assertEqual([b.cget("text") for b in win.video_panel.conflict_buttons], ["MKV в 1080p"])
 
+    def test_video_done_muxed_omits_audio_stage_line(self):
+        import contextlib
+        import main
+        import time
+        import video
+
+        muxed_meta = {
+            "id": "m" * 11,
+            "title": "Muxed Clip",
+            "duration": 5,
+            "formats": [
+                {
+                    "format_id": "18",
+                    "vcodec": "avc1.42001E",
+                    "acodec": "mp4a.40.2",
+                    "width": 640,
+                    "height": 360,
+                    "fps": 30,
+                    "ext": "mp4",
+                }
+            ],
+        }
+        cat = video.analyze_formats(muxed_meta)
+        plan = video.resolve_selection(cat, video.QUALITY_UP_TO_1080, video.FORMAT_MP4)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache_data = root / "data"
+            target_dir = root / "videos"
+            target_dir.mkdir()
+
+            def fake_yt(params, url, timeout=600, *, cancel=None, on_line=None, show_progress=False):
+                out_tpl = params[params.index("-o") + 1]
+                out_path = Path(out_tpl.replace("%%", "%").replace("%(ext)s", "mp4"))
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"muxed-stream")
+                return b""
+
+            def fake_ff(*args, timeout=600, cancel=None):
+                Path(args[-1]).write_bytes(b"muxed-out")
+                return b""
+
+            probe_ok = {
+                "format": {"duration": "5.0"},
+                "streams": [
+                    {"codec_type": "video", "codec_name": "h264", "width": 640, "height": 360},
+                    {"codec_type": "audio", "codec_name": "aac"},
+                ],
+            }
+            with (
+                patch.object(e, "DATA", cache_data),
+                patch.object(e.runtime, "server", side_effect=lambda *a, **kw: contextlib.nullcontext()),
+                patch.object(e, "yt", side_effect=fake_yt),
+                patch.object(e, "ff", side_effect=fake_ff),
+                patch.object(e, "info", return_value=probe_ok),
+            ):
+                res = video.download_video(
+                    "m" * 11,
+                    plan,
+                    target_dir,
+                    lambda _s: None,
+                    snapshot=(time.monotonic(), muxed_meta),
+                )
+            self.assertTrue(res["is_muxed"])
+            with (
+                patch.object(main.Window, "prepare"),
+                patch.object(main.tk.Tk, "mainloop"),
+                patch.object(main.tk.Tk, "deiconify"),
+                patch.object(main.tk.Tk, "after"),
+            ):
+                win = self._make_window({"media_mode": "video"}, video_dir=target_dir)
+                win.ready = True
+                win.q.put(("video_done", res))
+                win.poll()
+                self.assertNotIn("Загрузка звука", win.message.get())
+                self.assertIn("Загрузка видео", win.message.get())
+                self.assertIn("Объединение", win.message.get())
+                self.assertIn("Готово", win.message.get())
+
     def test_smoke_test_covers_both_themes_and_both_modes(self):
         import main
 
@@ -1101,3 +1209,7 @@ class TestVideoGUI(unittest.TestCase):
                 {**main.DEFAULTS, "theme": theme, "dark": theme == "dark"},
                 hidden=True,
             )
+
+
+if __name__ == "__main__":
+    unittest.main()

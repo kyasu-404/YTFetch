@@ -2376,7 +2376,9 @@ class Window:
                 self.last_saved_video = Path(value["path"])
                 self.update_folder_info()
                 self.update_preview_details()
-                has_audio_step = bool(value.get("has_audio"))
+                has_audio_step = bool(value.get("has_audio")) and not bool(
+                    value.get("is_muxed")
+                )
                 stage_line = video.format_stage_line("done", has_audio_step=has_audio_step)
                 size_txt = video.format_size(value.get("size"))
                 details = [
@@ -2434,14 +2436,26 @@ def load_settings():
         settings["mode"] = DEFAULTS["mode"]
     if settings.get("theme") not in THEMES:
         settings["theme"] = DEFAULTS["theme"]
+    if not isinstance(settings.get("last_dir"), str) or "\x00" in settings["last_dir"]:
+        settings["last_dir"] = ""
     if not isinstance(settings.get("recent"), list):
         settings["recent"] = []
+    else:
+        settings["recent"] = [
+            x for x in settings["recent"] if isinstance(x, str) and x and "\x00" not in x
+        ]
     if settings.get("media_mode") not in ("audio", "video"):
         settings["media_mode"] = DEFAULTS["media_mode"]
-    if not isinstance(settings.get("video_dir"), str):
+    if not isinstance(settings.get("video_dir"), str) or "\x00" in settings["video_dir"]:
         settings["video_dir"] = ""
     if not isinstance(settings.get("video_recent"), list):
         settings["video_recent"] = []
+    else:
+        settings["video_recent"] = [
+            x
+            for x in settings["video_recent"]
+            if isinstance(x, str) and x and "\x00" not in x
+        ]
     vq = settings.get("video_quality")
     if not (
         isinstance(vq, str)
