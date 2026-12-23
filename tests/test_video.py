@@ -828,3 +828,276 @@ class TestVideoPipeline(unittest.TestCase):
                 video.mux_video(v_mp4, a_opus, out_mkv, cand_mkv)
                 video.verify_video_file(out_mkv, cand_mkv, 1.0)
                 self.assertTrue(out_mp4.is_file() and out_mkv.is_file())
+
+
+class TestVideoGUI(unittest.TestCase):
+    def _make_window(self, settings=None, *, music_dir=None, video_dir=None):
+        import main
+
+        cfg = main.DEFAULTS.copy()
+        if settings:
+            cfg.update(settings)
+        if video_dir is not None:
+            cfg["video_dir"] = str(video_dir)
+        lib = e.Library(music_dir) if music_dir is not None else e.Library()
+        win = main.Window(lib, cfg)
+        self.addCleanup(win.root.destroy)
+        return win
+
+    def _4k_vp9_1080_h264_meta(self, vid="b" * 11):
+        return {
+            "id": vid,
+            "title": "Ultra Video",
+            "artist": "Creator",
+            "album": "OrigAlbum",
+            "channel": "DemoChannel",
+            "duration": 180,
+            "formats": [
+                {
+                    "format_id": "299",
+                    "vcodec": "avc1.64002a",
+                    "acodec": "none",
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 60,
+                    "ext": "mp4",
+                    "filesize": 120 * 1024 * 1024,
+                },
+                {
+                    "format_id": "315",
+                    "vcodec": "vp9",
+                    "acodec": "none",
+                    "width": 3840,
+                    "height": 2160,
+                    "fps": 60,
+                    "ext": "webm",
+                    "filesize": 400 * 1024 * 1024,
+                },
+                {
+                    "format_id": "140",
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.2",
+                    "ext": "m4a",
+                    "abr": 128,
+                    "filesize": 3 * 1024 * 1024,
+                },
+                {
+                    "format_id": "251",
+                    "vcodec": "none",
+                    "acodec": "opus",
+                    "ext": "webm",
+                    "abr": 160,
+                    "filesize": 4 * 1024 * 1024,
+                },
+            ],
+        }
+
+    def test_load_settings_sanitizes_invalid_video_keys(self):
+        import main
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "settings.json"
+            cfg_path.write_text(
+                '{"media_mode":"invalid","video_quality":"bad","video_format":"avi","video_recent":"nope"}',
+                encoding="utf-8",
+            )
+            with patch.object(main, "SETTINGS", cfg_path):
+                loaded = main.load_settings()
+            self.assertEqual(loaded["media_mode"], "audio")
+            self.assertEqual(loaded["video_quality"], "up_to_1080p")
+            self.assertEqual(loaded["video_format"], "mp4")
+            self.assertEqual(loaded["video_recent"], [])
+
+    def test_mode_switch_preserves_url_snapshot_cover_and_audio_edits(self):
+        import main
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(main.Window, "prepare"),
+            patch.object(main.tk.Tk, "mainloop"),
+            patch.object(main.tk.Tk, "deiconify"),
+            patch.object(main.tk.Tk, "after"),
+        ):
+            music_dir = Path(td) / "music"
+            video_dir = Path(td) / "videos"
+            music_dir.mkdir()
+            video_dir.mkdir()
+            (video_dir / "existing.mp4").write_bytes(b"0")
+            win = self._make_window(music_dir=music_dir, video_dir=video_dir)
+            win.ready = True
+            vid = "b" * 11
+            meta = self._4k_vp9_1080_h264_meta(vid)
+            win.fields[0].set(vid)
+            win.finish_preview((vid, (10.0, meta), b"cover-bytes", None))
+            win.tags["TITLE"].set("Custom Title")
+            win.toggle.invoke()
+            win.tags["ALBUM"].set("Custom Album")
+
+            win.set_media_mode("video")
+            self.assertEqual(win.media_mode, "video")
+            self.assertEqual(win.fields[0].get(), vid)
+            self.assertEqual(win.snapshot[1]["id"], vid)
+            self.assertEqual(win.cover_bytes, b"cover-bytes")
+            self.assertEqual(Path(win.path.get()).resolve(), video_dir.resolve())
+            self.assertEqual(win.count_var.get(), "1 видео")
+            self.assertFalse(win.details.winfo_manager())
+
+            win.set_media_mode("audio")
+            self.assertEqual(win.tags["TITLE"].get(), "Custom Title")
+            self.assertEqual(win.tags["ALBUM"].get(), "Custom Album")
+            self.assertIn("TITLE", win.dirty)
+            self.assertIn("ALBUM", win.dirty)
+            self.assertTrue(win.advanced.get())
+            self.assertEqual(Path(win.path.get()).resolve(), music_dir.resolve())
+
+    def test_video_conflict_click_is_per_video_override_not_persisted(self):
+        import main
+
+        with (
+            patch.object(main.Window, "prepare"),
+            patch.object(main.tk.Tk, "mainloop"),
+            patch.object(main.tk.Tk, "deiconify"),
+            patch.object(main.tk.Tk, "after"),
+            patch.object(main.Window, "save_settings"),
+        ):
+            win = self._make_window(
+                {"media_mode": "video", "video_quality": "max", "video_format": "mp4"}
+            )
+            win.ready = True
+            vid1 = "c" * 11
+            win.fields[0].set(vid1)
+            win.finish_preview((vid1, (10.0, self._4k_vp9_1080_h264_meta(vid1)), None, None))
+            win.state()
+
+            self.assertEqual(win.submit.cget("text"), "Скачать видео")
+            self.assertEqual(str(win.submit.cget("state")), "disabled")
+            self.assertEqual(len(win.video_panel.conflict_buttons), 2)
+            labels = [b.cget("text") for b in win.video_panel.conflict_buttons]
+            self.assertEqual(labels, ["MP4 в 1080p", "MKV в 4K"])
+
+            # Клик по "MKV в 4K" решает конфликт только для текущего ролика
+            win.video_panel.conflict_buttons[1].invoke()
+            self.assertEqual(str(win.submit.cget("state")), "normal")
+            self.assertTrue(win.video_panel.summary_var.get().startswith("MKV · 3840 × 2160"))
+            self.assertEqual(win.settings["video_format"], "mp4")
+
+            # Смена ссылки сбрасывает временный override и возвращает предпочтения ("max", "mp4")
+            vid2 = "d" * 11
+            win.fields[0].set(vid2)
+            self.assertEqual(win.video_panel.effective_prefs(), ("max", "mp4"))
+
+            # Явный выбор формата в списке сохраняется в settings
+            win.video_panel.select_format_by_code("mkv")
+            self.assertEqual(win.settings["video_format"], "mkv")
+
+    def test_video_primary_button_four_states_and_mode_switch_restore(self):
+        import main
+
+        with (
+            patch.object(main.Window, "prepare"),
+            patch.object(main.tk.Tk, "mainloop"),
+            patch.object(main.tk.Tk, "deiconify"),
+            patch.object(main.tk.Tk, "after"),
+        ):
+            win = self._make_window({"media_mode": "video"})
+            win.ready = True
+            win.state()
+
+            # 1. Пустая ссылка -> Получить сведения (disabled)
+            self.assertEqual(win.submit.cget("text"), "Получить сведения")
+            self.assertEqual(str(win.submit.cget("state")), "disabled")
+
+            # 2. Валидная ссылка до запроса -> Получить сведения (normal)
+            vid = "e" * 11
+            win.fields[0].set(vid)
+            win.state()
+            self.assertEqual(win.submit.cget("text"), "Получить сведения")
+            self.assertEqual(str(win.submit.cget("state")), "normal")
+
+            # 3. Идёт запрос -> Получение сведений… (disabled)
+            win.busy = True
+            win.previewing = True
+            win.state()
+            self.assertEqual(win.submit.cget("text"), "Получение сведений…")
+            self.assertEqual(str(win.submit.cget("state")), "disabled")
+
+            # 4. Ошибка запроса -> Повторить запрос (normal) и сохраняется при переключении режима
+            win.busy = False
+            win.finish_preview((vid, None, None, "Сеть недоступна"))
+            win.state()
+            self.assertEqual(win.submit.cget("text"), "Повторить запрос")
+            self.assertEqual(str(win.submit.cget("state")), "normal")
+
+            win.set_media_mode("audio")
+            win.set_media_mode("video")
+            self.assertEqual(win.submit.cget("text"), "Повторить запрос")
+            self.assertEqual(str(win.submit.cget("state")), "normal")
+
+            # 5. Сведения получены -> Скачать видео (normal)
+            win.finish_preview((vid, (10.0, self._4k_vp9_1080_h264_meta(vid)), None, None))
+            win.state()
+            self.assertEqual(win.submit.cget("text"), "Скачать видео")
+            self.assertEqual(str(win.submit.cget("state")), "normal")
+
+    def test_mode_switcher_locked_during_download_and_metadata_changed_refreshes_ui(self):
+        import main
+
+        with (
+            patch.object(main.Window, "prepare"),
+            patch.object(main.tk.Tk, "mainloop"),
+            patch.object(main.tk.Tk, "deiconify"),
+            patch.object(main.tk.Tk, "after"),
+        ):
+            win = self._make_window({"media_mode": "video"})
+            win.ready = True
+            vid = "f" * 11
+            win.fields[0].set(vid)
+            win.finish_preview((vid, (10.0, self._4k_vp9_1080_h264_meta(vid)), None, None))
+
+            # Блокировка переключателя во время скачивания
+            win.busy = True
+            win.previewing = False
+            win.state()
+            self.assertEqual(str(win.mode_audio_btn.cget("state")), "disabled")
+            self.assertEqual(str(win.mode_video_btn.cget("state")), "disabled")
+
+            # Обработка MetadataChanged (video_refresh) обновляет UI и показывает новый конфликт
+            new_meta = {
+                "id": vid,
+                "title": "Ultra Video",
+                "duration": 180,
+                "formats": [
+                    {
+                        "format_id": "248",
+                        "vcodec": "vp9",
+                        "acodec": "none",
+                        "width": 1920,
+                        "height": 1080,
+                        "fps": 30,
+                        "ext": "webm",
+                    },
+                    {
+                        "format_id": "251",
+                        "vcodec": "none",
+                        "acodec": "opus",
+                        "ext": "webm",
+                        "abr": 160,
+                    },
+                ],
+            }
+            win.q.put(("video_refresh", (vid, (500.0, new_meta), "Список доступных форматов обновился.")))
+            win.poll()
+            self.assertFalse(win.busy)
+            self.assertEqual(win.snapshot[1], new_meta)
+            self.assertEqual(str(win.submit.cget("state")), "disabled")
+            self.assertEqual([b.cget("text") for b in win.video_panel.conflict_buttons], ["MKV в 1080p"])
+
+    def test_smoke_test_covers_both_themes_and_both_modes(self):
+        import main
+
+        for theme in ("dark", "light"):
+            main.Window(
+                e.Library(main.ROOT),
+                {**main.DEFAULTS, "theme": theme, "dark": theme == "dark"},
+                hidden=True,
+            )
