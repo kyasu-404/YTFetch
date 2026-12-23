@@ -13,6 +13,7 @@ __pycache__/
 .ruff_cache/
 .vscode/
 .idea/
+AGENTS.md
 .env*
 *cookie*
 *.conf

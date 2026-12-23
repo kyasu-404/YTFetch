@@ -19,13 +19,18 @@ from packages import (
     REPOS,
     environment,
     install,
+    prune_unused,
+    remove_entry,
     valid,
 )
 from releases import (
     DATA,
     HIDDEN,
     Problem,
+    attach_job,
+    close_job,
     digest,
+    kill_tree,
     latest,
     read_json,
     version,
@@ -43,12 +48,24 @@ DB = DATA / "installed.json"
 
 
 def search(name):
+    seen = set()
+    candidates = []
     for entry in os.get_exec_path():
-        p = Path(entry.strip('"'))
-        if p.is_absolute() and (p / (name + ".exe")).is_file():
-            yield p / (name + ".exe")
+        cleaned = entry.strip().strip('"').strip()
+        if not cleaned:
+            continue
+        p = Path(cleaned)
+        if p.is_absolute():
+            candidates.append(p / (name + ".exe"))
     if name == "deno":
-        yield Path.home() / ".deno/bin/deno.exe"
+        candidates.append(Path.home() / ".deno/bin/deno.exe")
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        key = os.path.normcase(str(cand.resolve()))
+        if key not in seen:
+            seen.add(key)
+            yield cand
 
 
 def probe(name, path):
@@ -62,7 +79,7 @@ def probe(name, path):
     try:
         r = sp.run(
             [path, *args],
-            cwd=DATA,
+            cwd=DATA if DATA.is_dir() else None,
             env=environment(),
             capture_output=True,
             stdin=sp.DEVNULL,
@@ -164,7 +181,8 @@ class Runtime:
                 or not (folder / "node_modules").is_dir()
             ):
                 return False
-            if read_json(folder / "package.json", {}).get("version") != PAIR:
+            pkg = read_json(folder / "package.json", {})
+            if not isinstance(pkg, dict) or pkg.get("version") != PAIR:
                 return False
             self.paths[key] = folder
             with self.server(status):
@@ -194,21 +212,29 @@ class Runtime:
             if (
                 key == "server"
                 and self.mode != "local"
-                and not valid("server", self.active.get(key))
+                and not (
+                    valid("server", self.active.get(key))
+                    and (DATA / self.active[key]["path"] / "node_modules").is_dir()
+                )
                 and occupied()
                 and ping(PORT)
             ):
+                selected.pop(key, None)
                 self.report[key] = f"{PAIR}  ·  Внешний сервер  ·  127.0.0.1:{PORT}"
                 continue
             for folder, entry in self.candidates(key, status):
+                fresh = bool(
+                    entry
+                    and entry not in (self.active.get(key), self.backup.get(key))
+                )
                 try:
                     if not self.accept(key, folder, status):
+                        if fresh:
+                            remove_entry(entry)
                         continue
                 except (Problem, OSError, ValueError):
-                    if entry and entry not in (
-                        self.active.get(key),
-                        self.backup.get(key),
-                    ):
+                    if fresh:
+                        remove_entry(entry)
                         raise
                     continue
                 if entry:
@@ -226,6 +252,8 @@ class Runtime:
                                 },
                             },
                         )
+                else:
+                    selected.pop(key, None)
                 break
             else:
                 raise Problem(
@@ -245,16 +273,20 @@ class Runtime:
             ):
                 fallback = install("yt-dlp", status)
                 if not self.accept("yt-dlp", DATA / fallback["path"], status):
+                    remove_entry(fallback)
                     raise Problem("Загруженный yt-dlp не запускается.")
             selected["yt-dlp"] = fallback
             self.check_stack()
-        if selected != self.active:
-            if self.active:
-                write_json(DATA / "previous.json", self.active)
-            write_json(DB, selected)
-        self.active = selected
-        if updates:
-            self.update(status)
+        if self.mode != "system":
+            if selected != self.active:
+                if self.active:
+                    write_json(DATA / "previous.json", self.active)
+                    self.backup = dict(self.active)
+                write_json(DB, selected)
+            self.active = selected
+            if updates:
+                self.update(status)
+            prune_unused(self.active, self.backup)
         write_json(
             DATA / "logs" / "diagnostics.json",
             dict(mode=self.mode, components=self.report, notes=self.notes),
@@ -301,20 +333,31 @@ class Runtime:
             )
 
     def update(self, status):
+        if self.mode == "system":
+            return
+        pre_update = dict(self.active)
+        backup_written = False
         for key, repo in {**REPOS, "server": BG}.items():
             try:
                 status("Проверяю обновления · " + key)
                 rel = latest(repo)
-                tag = rel["tag_name"]
+                tag = rel.get("tag_name") if isinstance(rel, dict) else None
+                if not isinstance(tag, str):
+                    continue
                 if version(tag) <= version(self.report[key].split()[0]):
                     continue
-                if key == "server" or not self.paths[key].is_relative_to(DATA):
+                if (
+                    key == "server"
+                    or key not in self.paths
+                    or not self.paths[key].is_relative_to(DATA)
+                ):
                     self.notes.append(
                         f"{key} {tag} доступен · "
                         + ("обновляется с YTFetch" if key == "server" else "системный")
                     )
                     continue
                 old_paths, old_report = self.paths.copy(), self.report.copy()
+                entry = None
                 try:
                     entry = install(key, status, self.paths["deno"], rel)
                     if not self.accept(key, DATA / entry["path"], status):
@@ -323,19 +366,23 @@ class Runtime:
                     if key == "deno":
                         with self.server(status):
                             pass
-                    write_json(DATA / "previous.json", self.active)
+                    if not backup_written and pre_update:
+                        write_json(DATA / "previous.json", pre_update)
+                        self.backup = dict(pre_update)
+                        backup_written = True
                     updated = {**self.active, key: entry}
                     write_json(DB, updated)
                     self.active = updated
                 except Exception:
                     self.paths, self.report = old_paths, old_report
+                    remove_entry(entry)
                     raise
                 self.notes.append(f"{key} обновлён до {tag}")
             except Exception as e:
                 self.notes.append(f"{key} · обновление пропущено ({type(e).__name__})")
 
     @contextlib.contextmanager
-    def server(self, status):
+    def server(self, status, *, cancel=None):
         if (
             "server" not in self.paths
             and self.mode != "local"
@@ -347,42 +394,85 @@ class Runtime:
             return
         if "server" not in self.paths:
             raise Problem("Внешний bgutil остановлен. Повторите проверку компонентов.")
-        self.port = free_port() if occupied() else PORT
-        status(f"Запускаю bgutil · 127.0.0.1:{self.port}")
-        p = sp.Popen(
-            [
-                self.paths["deno"],
-                "run",
-                "--cached-only",
-                "--node-modules-dir=manual",
-                "--allow-env",
-                "--allow-net",
-                "--allow-ffi=.",
-                "--allow-read=.",
-                "../src/main.ts",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(self.port),
-            ],
-            cwd=self.paths["server"] / "node_modules",
-            env=environment(),
-            creationflags=HIDDEN,
-            stdin=sp.DEVNULL,
-            stdout=sp.DEVNULL,
-            stderr=sp.DEVNULL,
-        )
+
+        p = None
+        job = None
+        for attempt in range(3):
+            if cancel is not None and cancel.is_set():
+                raise Problem("Операция отменена.")
+            self.port = (
+                free_port()
+                if (attempt > 0 or occupied())
+                else PORT
+            )
+            status(f"Запускаю bgutil · 127.0.0.1:{self.port}")
+            p = sp.Popen(
+                [
+                    self.paths["deno"],
+                    "run",
+                    "--cached-only",
+                    "--node-modules-dir=manual",
+                    "--allow-env",
+                    "--allow-net",
+                    "--allow-ffi=.",
+                    "--allow-read=.",
+                    "../src/main.ts",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(self.port),
+                ],
+                cwd=self.paths["server"] / "node_modules",
+                env=environment(),
+                creationflags=HIDDEN,
+                stdin=sp.DEVNULL,
+                stdout=sp.DEVNULL,
+                stderr=sp.PIPE,
+            )
+            job = attach_job(p)
+            started = False
+            exited_early = False
+            try:
+                for _ in range(80):
+                    if cancel is not None and cancel.is_set():
+                        kill_tree(p, job)
+                        job = None
+                        raise Problem("Операция отменена.")
+                    if p.poll() is not None:
+                        exited_early = True
+                        break
+                    if ping(self.port):
+                        started = True
+                        break
+                    time.sleep(0.2)
+            except BaseException:
+                kill_tree(p, job)
+                raise
+            if started:
+                break
+            err_text = ""
+            if p.stderr is not None:
+                with contextlib.suppress(OSError):
+                    err_text = p.stderr.read(8192).decode("utf-8", "replace")
+                    p.stderr.close()
+            kill_tree(p, job)
+            job = None
+            if exited_early and attempt < 2:
+                continue
+            if err_text:
+                with contextlib.suppress(OSError):
+                    log_dir = DATA / "logs"
+                    log_dir.mkdir(parents=True, exist_ok=True)
+                    (log_dir / "bgutil.log").write_text(err_text, encoding="utf-8")
+            raise Problem(
+                "bgutil завершился при запуске." if exited_early else "Нет ответа от bgutil."
+            )
+
         try:
-            for _ in range(80):
-                if p.poll() is not None:
-                    raise Problem("bgutil завершился при запуске.")
-                if ping(self.port):
-                    break
-                time.sleep(0.2)
-            else:
-                raise Problem("Нет ответа от bgutil.")
             yield
         finally:
-            if p.poll() is None:
-                p.kill()
-            p.wait()
+            if p is not None:
+                if p.stderr is not None:
+                    with contextlib.suppress(OSError):
+                        p.stderr.close()
+                kill_tree(p, job)
