@@ -91,9 +91,18 @@ def write_json(p, obj):
     atomic(p, json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
-def digest(p):
+def digest(p, *, cancel=None):
+    check_cancel(cancel)
+    if cancel is None:
+        with p.open("rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest()
+    h = hashlib.sha256()
     with p.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+        while chunk := f.read(1024 * 1024):
+            check_cancel(cancel)
+            h.update(chunk)
+    check_cancel(cancel)
+    return h.hexdigest()
 
 
 def youtube_id(raw):
@@ -170,7 +179,7 @@ def _map_command_error(tool, returncode, stderr_bytes):
         ),
         ("private video", "Это закрытое видео."),
         ("video unavailable", "Видео недоступно."),
-        ("requested format", "Выбранный аудиопоток недоступен. Повторите попытку."),
+        ("requested format", "Выбранный поток недоступен. Повторите попытку."),
         ("no space", "На диске закончилось место."),
         ("timed out", "Нет ответа от сервера. Повторите попытку."),
     ]:
@@ -338,7 +347,8 @@ def yt(params, url, timeout=600, *, cancel=None, on_line=None, show_progress=Fal
     )
 
 
-def choose(formats):
+def choose(formats, *, allowed_codecs=None):
+    allowed = set(allowed_codecs or ("opus", "aac"))
     choices = []
     for f in formats:
         if not isinstance(f, dict):
@@ -346,7 +356,9 @@ def choose(formats):
         codec = f.get("acodec") or ""
         if f.get("vcodec") != "none" or f.get("has_drm"):
             continue
-        if not (codec == "opus" or codec.startswith(("mp4a", "aac"))):
+        is_opus = codec == "opus"
+        is_aac = codec.startswith(("mp4a", "aac"))
+        if not ((is_opus and "opus" in allowed) or (is_aac and "aac" in allowed)):
             continue
         ext = f.get("ext")
         if ext is not None and ext not in SUPPORTED_CONTAINERS:
@@ -603,9 +615,11 @@ def fetch(vid, cache, status, snapshot=None, *, progress=None, cancel=None):
         raise
 
 
-def ff(*args, cancel=None):
+def ff(*args, timeout=600, cancel=None):
     return command(
-        ["ffmpeg", "-nostdin", "-v", "error", "-xerror", *args], 600, cancel=cancel
+        ["ffmpeg", "-nostdin", "-v", "error", "-xerror", *args],
+        timeout,
+        cancel=cancel,
     )
 
 
@@ -1224,21 +1238,26 @@ def folder_state(folder):
     return DATA / "libraries" / key
 
 
-def publish(tmp, end, checksum):
+def publish(tmp, end, checksum, *, prefix=".music-", cancel=None):
     # Копируем рядом с местом назначения, даже если кэш на другом диске.
     # В Windows rename внутри одного каталога не заменяет существующий файл.
+    check_cancel(cancel)
     partial = None
     try:
         with tempfile.NamedTemporaryFile(
-            dir=end.parent, prefix=".music-", suffix=".part", delete=False
+            dir=end.parent, prefix=prefix, suffix=".part", delete=False
         ) as out:
             partial = Path(out.name)
             with tmp.open("rb") as src:
-                shutil.copyfileobj(src, out)
+                while chunk := src.read(1024 * 1024):
+                    check_cancel(cancel)
+                    out.write(chunk)
         need(
-            digest(partial) == checksum,
+            digest(partial, cancel=cancel) == checksum,
             "Копия не прошла проверку. Повторите сохранение.",
         )
+        # Точка невозврата: последняя проверка отмены строго до атомарного rename.
+        check_cancel(cancel)
         partial.rename(end)
         partial = None
     finally:
