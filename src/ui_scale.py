@@ -136,7 +136,8 @@ class Viewport(ttk.Frame):
         self._fit_key = None
         self._minimum_width = 0
         self._scale = 1.0
-        self._pending = False
+        self._pending = None
+        self._destroying = False
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
         self.canvas = tk.Canvas(self, bg=bg, borderwidth=0, highlightthickness=0,
@@ -149,6 +150,7 @@ class Viewport(ttk.Frame):
         self.content = ttk.Frame(self.canvas, padding=padding)
         self.item = self.canvas.create_window(0, 0, window=self.content, anchor="nw")
         self.bind("<Configure>", self._layout, add="+")
+        self.bind("<Destroy>", self._destroyed, add="+")
         self.content.bind("<Configure>", self._layout, add="+")
         win.bind("<MouseWheel>", self._wheel, add="+")
         win.bind("<FocusIn>", self._focus, add="+")
@@ -162,13 +164,25 @@ class Viewport(ttk.Frame):
         self.canvas.configure(bg=color)
 
     def _configured(self, event):
-        if self._pending or (event.widget != self.win and not self._in_content(event.widget)):
+        if self._destroying or self._pending is not None:
             return
-        self._pending = True
-        self.after_idle(self._refresh)
+        if event.widget != self.win and not self._in_content(event.widget):
+            return
+        self._pending = self.after_idle(self._refresh)
+
+    def _destroyed(self, event):
+        if event.widget != self:
+            return
+        self._destroying = True
+        if self._pending is not None:
+            try:
+                self.after_cancel(self._pending)
+            except tk.TclError:
+                pass
+            self._pending = None
 
     def _refresh(self):
-        self._pending = False
+        self._pending = None
         if not self.winfo_exists() or not self.win.winfo_viewable():
             return
         bounds = work_area(self.win)
