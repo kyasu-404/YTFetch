@@ -7,6 +7,10 @@ import engine
 import video
 
 
+
+def space(px, value):
+    return tuple(px(v) for v in value) if isinstance(value, tuple) else px(value)
+
 class AudioPanel:
     """Панель параметров аудиодорожки и боковая панель дополнительных тегов."""
 
@@ -39,17 +43,17 @@ class AudioPanel:
         self.main_labels["TITLE"] = ttk.Label(
             self.frame, text="Название трека", style="CardField.TLabel"
         )
-        self.main_labels["TITLE"].grid(row=0, column=0, sticky="w", pady=(0, 4))
+        self.main_labels["TITLE"].grid(row=0, column=0, sticky="w", pady=space(px, (0, 4)))
         self.swap_btn = ttk.Button(
             self.frame,
             text="↕ Поменять местами",
             style="Card.Toolbutton",
             command=on_swap,
         )
-        self.swap_btn.grid(row=0, column=1, columnspan=2, sticky="e", pady=(0, 4))
+        self.swap_btn.grid(row=0, column=1, columnspan=2, sticky="e", pady=space(px, (0, 4)))
 
         self.title_entry = ttk.Entry(self.frame, textvariable=fields[1])
-        self.title_entry.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+        self.title_entry.grid(row=1, column=0, columnspan=3, sticky="ew", pady=space(px, (0, 8)))
         bind_entry_helpers(self.title_entry)
         self.title_entry.bind("<Return>", lambda _e: self.artist_entry.focus_set())
         self.entries.append(self.title_entry)
@@ -59,10 +63,10 @@ class AudioPanel:
             self.frame, text="Исполнитель", style="CardField.TLabel"
         )
         self.main_labels["ARTIST"].grid(
-            row=2, column=0, columnspan=3, sticky="w", pady=(0, 4)
+            row=2, column=0, columnspan=3, sticky="w", pady=space(px, (0, 4))
         )
         self.artist_entry = ttk.Entry(self.frame, textvariable=fields[2])
-        self.artist_entry.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 12))
+        self.artist_entry.grid(row=3, column=0, columnspan=3, sticky="ew", pady=space(px, (0, 12)))
         bind_entry_helpers(self.artist_entry)
         self.artist_entry.bind("<Return>", lambda _e: on_submit())
         self.entries.append(self.artist_entry)
@@ -84,21 +88,21 @@ class AudioPanel:
             style="Card.Toolbutton",
             command=on_reset_edits,
         )
-        self.reset_tags_btn.pack(side="left", padx=(0, 6))
+        self.reset_tags_btn.pack(side="left", padx=space(px, (0, 6)))
         self.refresh_btn = ttk.Button(
             tag_actions, text="Обновить теги", command=on_refresh_preview
         )
         self.refresh_btn.pack(side="left")
 
         # Extra tags expandable panel
-        self.details = ttk.Frame(body, style="Card.TFrame", padding=(14, 12))
+        self.details = ttk.Frame(body, style="Card.TFrame", padding=space(px, (14, 12)))
         self.details.columnconfigure((0, 1), weight=1, uniform="tags")
         for n, (key, caption) in enumerate(engine.EXTRA_FIELDS.items()):
             row, col = divmod(n, 2)
             lbl = ttk.Label(self.details, text=caption, style="ExtraField.TLabel")
-            lbl.grid(row=2 * row, column=col, sticky="w", padx=4, pady=(2, 2))
+            lbl.grid(row=2 * row, column=col, sticky="w", padx=space(px, 4), pady=space(px, (2, 2)))
             entry = ttk.Entry(self.details, textvariable=tags[key], width=20)
-            entry.grid(row=2 * row + 1, column=col, sticky="ew", padx=4, pady=(0, 6))
+            entry.grid(row=2 * row + 1, column=col, sticky="ew", padx=space(px, 4), pady=space(px, (0, 6)))
             bind_entry_helpers(entry)
             entry.bind("<Return>", lambda _e: on_submit())
             self.entries.append(entry)
@@ -112,14 +116,14 @@ class AudioPanel:
             wraplength=px(320),
         )
         self.validation_lbl.grid(
-            row=10, column=0, columnspan=2, sticky="w", padx=4, pady=(2, 2)
+            row=10, column=0, columnspan=2, sticky="w", padx=space(px, 4), pady=space(px, (2, 2))
         )
         self.validation_lbl.grid_remove()
 
         ttk.Label(self.details, textvariable=source_var, style="CardMuted.TLabel").grid(
-            row=11, column=0, columnspan=2, sticky="w", padx=4, pady=(2, 0)
+            row=11, column=0, columnspan=2, sticky="w", padx=space(px, 4), pady=space(px, (2, 0))
         )
-        self.details.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+        self.details.grid(row=0, column=1, sticky="nsew", padx=space(px, (10, 0)))
         if not advanced.get():
             self.details.grid_remove()
 
@@ -179,24 +183,24 @@ class VideoPanel:
 
         # Row 0-1: Quality & Format selectors
         ttk.Label(self.frame, text="Качество", style="CardField.TLabel").grid(
-            row=0, column=0, sticky="w", padx=(0, 8), pady=(0, 4)
+            row=0, column=0, sticky="w", padx=space(px, (0, 8)), pady=space(px, (0, 4))
         )
         ttk.Label(self.frame, text="Формат", style="CardField.TLabel").grid(
-            row=0, column=1, sticky="w", padx=(8, 0), pady=(0, 4)
+            row=0, column=1, sticky="w", padx=space(px, (8, 0)), pady=space(px, (0, 4))
         )
 
         self.quality_var = tk.StringVar()
         self.quality_combo = ttk.Combobox(
             self.frame, textvariable=self.quality_var, state="readonly"
         )
-        self.quality_combo.grid(row=1, column=0, sticky="ew", padx=(0, 8), pady=(0, 8))
+        self.quality_combo.grid(row=1, column=0, sticky="ew", padx=space(px, (0, 8)), pady=space(px, (0, 8)))
         self.quality_combo.bind("<<ComboboxSelected>>", self._on_quality_selected)
 
         self.format_var = tk.StringVar()
         self.format_combo = ttk.Combobox(
             self.frame, textvariable=self.format_var, state="readonly"
         )
-        self.format_combo.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=(0, 8))
+        self.format_combo.grid(row=1, column=1, sticky="ew", padx=space(px, (8, 0)), pady=space(px, (0, 8)))
         self.format_combo.configure(values=[lbl for _, lbl in self._format_items])
         self.format_combo.bind("<<ComboboxSelected>>", self._on_format_selected)
 
@@ -209,7 +213,7 @@ class VideoPanel:
             wraplength=px(480),
         )
         self.notice_lbl.grid(
-            row=2, column=0, columnspan=2, sticky="w", pady=(0, 6)
+            row=2, column=0, columnspan=2, sticky="w", pady=space(px, (0, 6))
         )
         self.notice_lbl.grid_remove()
 
@@ -223,12 +227,12 @@ class VideoPanel:
             style="CardWarn.TLabel",
             wraplength=px(480),
         )
-        self.conflict_lbl.grid(row=0, column=0, sticky="w", pady=(0, 6))
+        self.conflict_lbl.grid(row=0, column=0, sticky="w", pady=space(px, (0, 6)))
         self.conflict_btn_row = ttk.Frame(self.conflict_frame, style="CardInner.TFrame")
         self.conflict_btn_row.grid(row=1, column=0, sticky="w")
         self.conflict_buttons = []
         self.conflict_frame.grid(
-            row=3, column=0, columnspan=2, sticky="ew", pady=(0, 8)
+            row=3, column=0, columnspan=2, sticky="ew", pady=space(px, (0, 8))
         )
         self.conflict_frame.grid_remove()
 
@@ -243,7 +247,7 @@ class VideoPanel:
             wraplength=px(480),
         )
         self.summary_lbl.grid(
-            row=4, column=0, columnspan=2, sticky="w", pady=(2, 2)
+            row=4, column=0, columnspan=2, sticky="w", pady=space(px, (2, 2))
         )
 
         self._rebuild_view(notify=False)
@@ -326,7 +330,7 @@ class VideoPanel:
                 text=choice.label,
                 command=lambda ch=choice: self.apply_conflict_choice(ch),
             )
-            btn.pack(side="left", padx=(0 if i == 0 else 8, 0))
+            btn.pack(side="left", padx=(0 if i == 0 else self._px(8), 0))
             if self._locked:
                 btn.configure(state="disabled")
             self.conflict_buttons.append(btn)
@@ -407,6 +411,7 @@ class VideoPanel:
                 root.tk.call(
                     f"{popdown}.f.l",
                     "configure",
+                    "-font", "SunValleyBodyFont",
                     "-background",
                     palette["menu_bg"],
                     "-foreground",
