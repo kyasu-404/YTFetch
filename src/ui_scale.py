@@ -132,6 +132,11 @@ class Viewport(ttk.Frame):
     def __init__(self, win, *, bg, padding):
         super().__init__(win)
         self.win = win
+        self._layout_key = None
+        self._fit_key = None
+        self._minimum_width = 0
+        self._scale = 1.0
+        self._pending = False
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
         self.canvas = tk.Canvas(self, bg=bg, borderwidth=0, highlightthickness=0,
@@ -147,6 +152,8 @@ class Viewport(ttk.Frame):
         self.content.bind("<Configure>", self._layout, add="+")
         win.bind("<MouseWheel>", self._wheel, add="+")
         win.bind("<FocusIn>", self._focus, add="+")
+        for event_name in ("<Configure>", "<Map>", "<Unmap>"):
+            win.bind(event_name, self._configured, add="+")
 
     def preferred(self):
         return self.content.winfo_reqwidth(), self.content.winfo_reqheight()
@@ -154,11 +161,31 @@ class Viewport(ttk.Frame):
     def set_background(self, color):
         self.canvas.configure(bg=color)
 
+    def _configured(self, event):
+        if self._pending or (event.widget != self.win and not self._in_content(event.widget)):
+            return
+        self._pending = True
+        self.after_idle(self._refresh)
+
+    def _refresh(self):
+        self._pending = False
+        if not self.winfo_exists() or not self.win.winfo_viewable():
+            return
+        bounds = work_area(self.win)
+        if self._fit_key is not None and bounds != self._fit_key:
+            self.fit(self._scale, self._minimum_width, preserve=True)
+        self._layout()
+
     def _layout(self, _event=None):
         req_w, req_h = self.preferred()
         width, height = max(1, self.winfo_width()), max(1, self.winfo_height())
         if width <= 1 or height <= 1:
             return
+        key = (req_w, req_h, width, height, self.vscroll.winfo_reqwidth(),
+               self.hscroll.winfo_reqheight())
+        if key == self._layout_key:
+            return
+        self._layout_key = key
         v = h = False
         for _ in range(2):
             h = req_w > width - (self.vscroll.winfo_reqwidth() if v else 0)
@@ -208,19 +235,33 @@ class Viewport(ttk.Frame):
                 move((start + extent - visible) / max(1, total))
 
     def fit(self, scale, minimum_width=0, preserve=False):
+        self._scale = scale
+        self._minimum_width = minimum_width
+        self._fit_key = work_area(self.win)
         self.win.update_idletasks()
         req_w, req_h = self.preferred()
         req_w = max(minimum_width, req_w)
         limit_w, limit_h = available_size(self.win, scale)
+        bar_w, bar_h = self.vscroll.winfo_reqwidth(), self.hscroll.winfo_reqheight()
         width, height = min(req_w, limit_w), min(req_h, limit_h)
-        self.canvas.configure(width=width, height=height)
+        # Account for the other scrollbar where there is room. In particular,
+        # vertical overflow alone must not force horizontal scrolling.
+        v = req_h > limit_h
+        h = req_w > limit_w
+        for _ in range(2):
+            h = req_w + (bar_w if v else 0) > limit_w
+            v = req_h + (bar_h if h else 0) > limit_h
+        width = min(limit_w, req_w + (bar_w if v else 0))
+        height = min(limit_h, req_h + (bar_h if h else 0))
+        self.canvas.configure(width=max(1, width - (bar_w if v else 0)),
+                              height=max(1, height - (bar_h if h else 0)))
         self.win.minsize(width, height)
         if self.win.wm_state() == "zoomed":
             return
         if preserve:
             width = min(limit_w, max(width, self.win.winfo_width()))
             height = min(limit_h, max(height, self.win.winfo_height()))
-        bounds = work_area(self.win)
+        bounds = self._fit_key
         self.win.geometry(f"{width}x{height}")
         self.win.update_idletasks()
         clamp_position(self.win, bounds)
