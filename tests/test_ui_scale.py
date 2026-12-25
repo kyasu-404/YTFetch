@@ -39,6 +39,47 @@ class DpiTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_vertical_overflow_reserves_scrollbar_without_horizontal_scroll(self):
+        from tkinter import ttk
+
+        root = tk.Tk()
+        try:
+            view = ui_scale.Viewport(root, bg="#ffffff", padding=8)
+            view.pack(fill="both", expand=True)
+            ttk.Label(view.content, text="Long vertical content\n" * 25).pack()
+            with patch.object(ui_scale, "available_size", return_value=(700, 180)):
+                view.fit(1)
+                root.update()
+            self.assertTrue(view.vscroll.winfo_ismapped())
+            self.assertFalse(view.hscroll.winfo_ismapped())
+        finally:
+            root.destroy()
+
+    def test_scroll_updates_after_dynamic_content_without_resize(self):
+        from tkinter import ttk
+
+        root = tk.Tk()
+        try:
+            root.geometry("360x180")
+            view = ui_scale.Viewport(root, bg="#ffffff", padding=8)
+            view.pack(fill="both", expand=True)
+            ttk.Label(view.content, text="Initial content").pack()
+            root.update()
+            self.assertFalse(view.vscroll.winfo_ismapped())
+            old_size = (root.winfo_width(), root.winfo_height())
+            dynamic = ttk.Label(view.content, text="New warning\n" * 25)
+            dynamic.pack()
+            root.update()
+            self.assertEqual((root.winfo_width(), root.winfo_height()), old_size)
+            self.assertTrue(view.vscroll.winfo_ismapped())
+            view.canvas.yview_moveto(1)
+            self.assertGreater(view.canvas.yview()[0], 0)
+            dynamic.pack_forget()
+            root.update()
+            self.assertFalse(view.vscroll.winfo_ismapped())
+        finally:
+            root.destroy()
+
     def test_full_window_at_multiple_scales_with_constrained_work_area(self):
         import main
         import engine
