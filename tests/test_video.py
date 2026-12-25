@@ -1349,6 +1349,7 @@ class TestVideoGUI(unittest.TestCase):
             return orig_geom(self_tk, newGeometry)
 
         with (
+            patch.object(main.ui_scale, "available_size", return_value=(4096, 4096)),
             patch.object(main.tk.Tk, "geometry", spy_geom),
             patch.object(main.Window, "prepare"),
             patch.object(main.tk.Tk, "mainloop"),
@@ -1359,7 +1360,7 @@ class TestVideoGUI(unittest.TestCase):
             win.root.update_idletasks()
             self.assertEqual(win.root.resizable(), (True, True))
             min_w, min_h = win.root.minsize()
-            req_h = win.root.winfo_reqheight()
+            req_h = win.viewport.preferred()[1]
             self.assertGreaterEqual(min_h, req_h)
             self.assertTrue(recorded_geoms)
             last_h = int(recorded_geoms[-1].split("+")[0].split("x")[1])
