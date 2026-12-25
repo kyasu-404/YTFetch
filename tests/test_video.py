@@ -1380,7 +1380,7 @@ class TestVideoGUI(unittest.TestCase):
             main.SETTINGS.resolve(),
             (releases.DATA / "settings.json").resolve(),
         )
-        self.assertEqual(releases.VERSION, "1.3.0")
+        self.assertEqual(releases.VERSION, "1.3.1")
 
     def test_smoke_test_covers_both_themes_and_both_modes(self):
         import main

@@ -27,12 +27,14 @@ from releases import (
     DATA,
     HIDDEN,
     Problem,
+    RateLimited,
     attach_job,
     close_job,
     digest,
     kill_tree,
     latest,
     read_json,
+    update_error,
     version,
     write_json,
 )
@@ -138,6 +140,7 @@ class Runtime:
         self.report = {}
         self.port = PORT
         self.notes = []
+        self.rate_limited = False
 
     def record(self, key, path, v):
         self.paths[key] = path
@@ -287,11 +290,14 @@ class Runtime:
             if updates:
                 self.update(status)
             prune_unused(self.active, self.backup)
+        self.save_diagnostics()
+        return self
+
+    def save_diagnostics(self):
         write_json(
             DATA / "logs" / "diagnostics.json",
             dict(mode=self.mode, components=self.report, notes=self.notes),
         )
-        return self
 
     def flags(self):
         return [
@@ -378,8 +384,12 @@ class Runtime:
                     remove_entry(entry)
                     raise
                 self.notes.append(f"{key} обновлён до {tag}")
+            except RateLimited as e:
+                self.rate_limited = True
+                self.notes.append(str(e))
+                break
             except Exception as e:
-                self.notes.append(f"{key} · обновление пропущено ({type(e).__name__})")
+                self.notes.append(f"{key} · обновление пропущено ({update_error(e)})")
 
     @contextlib.contextmanager
     def server(self, status, *, cancel=None):

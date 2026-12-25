@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 REPO = "kyasu-404/YTFetch"
 ROOT = (
     Path(sys.executable).parent
@@ -34,6 +34,33 @@ ALLOWED_DOWNLOAD_HOSTS = (
 
 class Problem(Exception):
     pass
+
+
+class RateLimited(Problem):
+    def __init__(self, until, code):
+        when = time.strftime("%d.%m %H:%M:%S", time.localtime(until))
+        super().__init__(f"Исчерпан лимит запросов GitHub (HTTP {code}). "
+                         f"Повторите проверку после {when}.")
+
+
+def _retry_time(error, now):
+    headers = error.headers or {}
+    exhausted = headers.get("X-RateLimit-Remaining") == "0"
+    if error.code != 429 and not (error.code == 403 and (exhausted or headers.get("Retry-After"))):
+        return None
+    deadlines = []
+    if exhausted:
+        with contextlib.suppress(ValueError):
+            deadlines.append(int(headers.get("X-RateLimit-Reset", "")))
+    with contextlib.suppress(ValueError):
+        deadlines.append(now + int(headers.get("Retry-After", "")))
+    return max((t for t in deadlines if now < t <= now + 86400), default=now + 60)
+
+
+def update_error(error):
+    if isinstance(error, HTTPError):
+        return f"HTTP {error.code}"
+    return type(error).__name__
 
 
 class _IO_COUNTERS(ctypes.Structure):
@@ -220,6 +247,14 @@ def request(url, timeout=30, *, strict_download=False):
 
 
 def latest(repo):
+    # All public release checks share the same GitHub API quota, even across restarts.
+    auth = bool(os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"))
+    cache = DATA / "cache" / ("github-auth.json" if auth else "github-public.json")
+    saved = read_json(cache, {})
+    until, code = saved.get("until"), saved.get("code")
+    now = int(time.time())
+    if code in (403, 429) and isinstance(until, int) and now < until <= now + 86400:
+        raise RateLimited(until, code)
     try:
         with request(f"https://api.github.com/repos/{repo}/releases/latest", 10) as r:
             data = json.load(r)
@@ -227,7 +262,14 @@ def latest(repo):
                 raise Problem("Некорректный ответ GitHub API.")
             return data
     except HTTPError as e:
+        until = _retry_time(e, int(time.time()))
+        if until:
+            e.close()
+            with contextlib.suppress(OSError):
+                write_json(cache, {"until": until, "code": e.code})
+            raise RateLimited(until, e.code) from e
         if e.code == 404 and repo == REPO:
+            e.close()
             return None
         raise
 

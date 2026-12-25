@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -79,6 +80,110 @@ class DpiTests(unittest.TestCase):
             self.assertFalse(view.vscroll.winfo_ismapped())
         finally:
             root.destroy()
+
+    def test_setup_and_wide_status_do_not_change_restored_window_size(self):
+        import main
+        import engine
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(ui_scale, "scale_for_window", return_value=1.25),
+            patch.object(ui_scale, "available_size", return_value=(2000, 1200)),
+            patch.object(main.tk.Tk, "after"),
+            patch.object(main.Window, "prepare"),
+            patch.object(main.Window, "save_settings"),
+            patch.object(main.tk.Tk, "mainloop"),
+        ):
+            win = main.Window(engine.Library(Path(tmp)), {**main.DEFAULTS, "theme": "dark"})
+            root = win.root
+            try:
+                root.update()
+                initial = root.minsize()
+                notes = [f"{name} · обновление пропущено (HTTPError)"
+                         for name in ("deno", "yt-dlp", "ffmpeg", "server")]
+                win.q.put(("setup", SimpleNamespace(report={}, notes=notes)))
+                win.poll()
+                root.update()
+                self.assertEqual(win.update_notes.get().splitlines(), notes)
+                self.assertEqual(win.viewport.preferred(), initial)
+                self.assertFalse(win.viewport.hscroll.winfo_ismapped())
+                self.assertFalse(win.viewport.vscroll.winfo_ismapped())
+
+                root.geometry("1500x950")
+                win.message.set(" · ".join(notes))
+                root.update()
+                self.assertGreater(win.info.winfo_width(), initial[0])
+                for mode in ("video", "audio"):
+                    win.set_media_mode(mode)
+                    root.update()
+                    self.assertLessEqual(root.minsize()[0], initial[0])
+                win.message.set("Готово")
+                win.fit_window()
+                root.update()
+                self.assertEqual(root.minsize(), initial)
+                self.assertEqual(root.winfo_width(), initial[0])
+            finally:
+                root.destroy()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows sizing loop")
+    def test_interactive_resize_restores_controls_and_latest_content(self):
+        import main
+        import engine
+        from PIL import Image
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(main.Window, "prepare"),
+            patch.object(main.Window, "save_settings"),
+            patch.object(main.tk.Tk, "mainloop"),
+            patch.object(ui_scale, "available_size", return_value=(2000, 1200)),
+            patch.object(ui_scale, "scale_for_window", return_value=1),
+            patch.object(main.tk.Tk, "after"),
+            patch.object(ui_scale, "sizing", return_value=False) as sizing,
+        ):
+            win = main.Window(engine.Library(Path(tmp)), {**main.DEFAULTS, "theme": "dark"})
+            root, view = win.root, win.viewport
+            try:
+                root.geometry("900x800")
+                root.update()
+                # CI runners may have no interactive desktop to paint the window.
+                def render(*, window):
+                    self.assertEqual(window, view.content.winfo_id())
+                    size = view.content.winfo_width(), view.content.winfo_height()
+                    self.assertLessEqual(size[0], root.winfo_width())
+                    self.assertLessEqual(size[1], root.winfo_height())
+                    return Image.new("RGB", size, "#222222")
+
+                with patch("resize_preview.ImageGrab.grab", side_effect=OSError):
+                    sizing.return_value = True
+                    root.geometry("860x800")
+                    root.update()
+                    self.assertIsNone(view._preview)
+                    self.assertEqual(view.content.winfo_width(), 860)
+                    sizing.return_value = False
+
+                with patch("resize_preview.ImageGrab.grab", side_effect=render):
+                    for mode in ("audio", "video"):
+                        win.set_media_mode(mode)
+                        root.update()
+                        sizing.return_value = True
+                        for width in (740, 1000, 710, 850):
+                            root.geometry(f"{width}x810")
+                            root.update()
+                            self.assertIsNotNone(view._preview)
+                            self.assertFalse(view.content.winfo_ismapped())
+                        win.message.set("Готово " + mode)
+                        sizing.return_value = False
+                        view.after_cancel(view._resize_job)
+                        view._finish_resize()
+                        root.update()
+                        self.assertIsNone(view._preview)
+                        self.assertTrue(win.info.winfo_ismapped())
+                        self.assertEqual(view.content.winfo_width(), root.winfo_width())
+                        self.assertEqual(view.canvas.find_all(), (view.item,))
+                        self.assertEqual(win.message.get(), "Готово " + mode)
+            finally:
+                root.destroy()
 
     def test_full_window_at_multiple_scales_with_constrained_work_area(self):
         import main

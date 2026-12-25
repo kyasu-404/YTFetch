@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from PIL import Image, ImageTk
+from resize_preview import ResizePreview, sizing
 
 # Logical pixel sizes at 96 DPI, matching the pinned sv-ttk theme.
 FONT_PIXELS = {
@@ -129,7 +130,7 @@ def clamp_position(win, bounds):
 class Viewport(ttk.Frame):
     """Normal fill/expand frame; reveal scrollbars only on actual overflow."""
 
-    def __init__(self, win, *, bg, padding):
+    def __init__(self, win, *, bg, padding, live_resize=False):
         super().__init__(win)
         self.win = win
         self._layout_key = None
@@ -137,6 +138,10 @@ class Viewport(ttk.Frame):
         self._minimum_width = 0
         self._scale = 1.0
         self._pending = None
+        self._resize_job = None
+        self._preview = None
+        self._hwnd = window_handle(win) if live_resize and sys.platform == "win32" else None
+        self._check_monitor = False
         self._destroying = False
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
@@ -149,9 +154,8 @@ class Viewport(ttk.Frame):
                               xscrollcommand=self.hscroll.set)
         self.content = ttk.Frame(self.canvas, padding=padding)
         self.item = self.canvas.create_window(0, 0, window=self.content, anchor="nw")
-        self.bind("<Configure>", self._layout, add="+")
+        self.bind("<Configure>", self._resize, add="+")
         self.bind("<Destroy>", self._destroyed, add="+")
-        self.content.bind("<Configure>", self._layout, add="+")
         win.bind("<MouseWheel>", self._wheel, add="+")
         win.bind("<FocusIn>", self._focus, add="+")
         for event_name in ("<Configure>", "<Map>", "<Unmap>"):
@@ -163,8 +167,55 @@ class Viewport(ttk.Frame):
     def set_background(self, color):
         self.canvas.configure(bg=color)
 
+    def _resize(self, event):
+        if (self._hwnd and self._preview is None and self._layout_key
+                and self.content.winfo_ismapped() and sizing(self._hwnd)
+                and not self.vscroll.winfo_ismapped() and not self.hscroll.winfo_ismapped()):
+            # Windows clips a child to the new client area before Tk resizes it.
+            # Settle a large first inward step before caching the right/bottom controls.
+            margin = px(10, self._scale)
+            if (self.content.winfo_width() > event.width + margin
+                    or self.content.winfo_height() > event.height + margin):
+                self._layout()
+                self.update_idletasks()
+                if (not sizing(self._hwnd) or self.vscroll.winfo_ismapped()
+                        or self.hscroll.winfo_ismapped()):
+                    return
+            try:
+                self._preview = ResizePreview(self)
+            except (OSError, ValueError, tk.TclError, KeyError, IndexError):
+                # The native layout remains usable if the window cannot be rendered.
+                self._layout()
+                return
+            self.canvas.itemconfigure(self.item, state="hidden")
+            self._resize_job = self.after(16, self._finish_resize)
+        if self._preview is not None:
+            try:
+                self._preview.draw(event.width, event.height)
+            except (OSError, ValueError, tk.TclError):
+                self.after_cancel(self._resize_job)
+                self._restore_content()
+        else:
+            self._layout()
+
+    def _finish_resize(self):
+        if sizing(self._hwnd):
+            self._resize_job = self.after(16, self._finish_resize)
+            return
+        self._restore_content()
+
+    def _restore_content(self):
+        self._resize_job = None
+        self._preview.clear()
+        self._preview = None
+        self.canvas.itemconfigure(self.item, state="normal")
+        self._layout_key = None
+        self._layout()
+
     def _configured(self, event):
-        if self._destroying or self._pending is not None:
+        if event.widget == self.win:
+            self._check_monitor = True
+        if self._destroying or self._pending is not None or self._preview is not None:
             return
         if event.widget != self.win and not self._in_content(event.widget):
             return
@@ -174,6 +225,9 @@ class Viewport(ttk.Frame):
         if event.widget != self:
             return
         self._destroying = True
+        if self._resize_job is not None:
+            self.after_cancel(self._resize_job)
+            self._resize_job = None
         if self._pending is not None:
             try:
                 self.after_cancel(self._pending)
@@ -185,12 +239,16 @@ class Viewport(ttk.Frame):
         self._pending = None
         if not self.winfo_exists() or not self.win.winfo_viewable():
             return
-        bounds = work_area(self.win)
-        if self._fit_key is not None and bounds != self._fit_key:
-            self.fit(self._scale, self._minimum_width, preserve=True)
-        self._layout()
+        if self._check_monitor:
+            self._check_monitor = False
+            if self._fit_key is not None and work_area(self.win) != self._fit_key:
+                self.fit(self._scale, self._minimum_width, preserve=True)
+        if self._resize_job is None:
+            self._layout()
 
     def _layout(self, _event=None):
+        if self._preview is not None:
+            return
         req_w, req_h = self.preferred()
         width, height = max(1, self.winfo_width()), max(1, self.winfo_height())
         if width <= 1 or height <= 1:
@@ -204,16 +262,18 @@ class Viewport(ttk.Frame):
         for _ in range(2):
             h = req_w > width - (self.vscroll.winfo_reqwidth() if v else 0)
             v = req_h > height - (self.hscroll.winfo_reqheight() if h else 0)
-        if v:
-            self.vscroll.grid(row=0, column=1, sticky="ns")
-        else:
-            self.vscroll.grid_remove()
-            self.canvas.yview_moveto(0)
-        if h:
-            self.hscroll.grid(row=1, column=0, sticky="ew")
-        else:
-            self.hscroll.grid_remove()
-            self.canvas.xview_moveto(0)
+        if v != bool(self.vscroll.winfo_manager()):
+            if v:
+                self.vscroll.grid(row=0, column=1, sticky="ns")
+            else:
+                self.vscroll.grid_remove()
+                self.canvas.yview_moveto(0)
+        if h != bool(self.hscroll.winfo_manager()):
+            if h:
+                self.hscroll.grid(row=1, column=0, sticky="ew")
+            else:
+                self.hscroll.grid_remove()
+                self.canvas.xview_moveto(0)
         content_w = max(req_w, width - (self.vscroll.winfo_reqwidth() if v else 0))
         content_h = max(req_h, height - (self.hscroll.winfo_reqheight() if h else 0))
         self.canvas.itemconfigure(self.item, width=content_w, height=content_h)
@@ -278,6 +338,7 @@ class Viewport(ttk.Frame):
         bounds = self._fit_key
         self.win.geometry(f"{width}x{height}")
         self.win.update_idletasks()
+        self._layout()
         clamp_position(self.win, bounds)
 
 

@@ -23,7 +23,7 @@ import updater
 import ui_scale
 import video
 from PIL import Image, ImageDraw, ImageOps, ImageTk
-from releases import DATA, ROOT, VERSION, Problem, read_json, write_json
+from releases import DATA, ROOT, VERSION, Problem, RateLimited, read_json, update_error, write_json
 from runtime import MODES, Runtime
 
 try:
@@ -284,7 +284,7 @@ class Window:
         self.dialog = None
         self.diag_tree = None
         self.diag_note_var = None
-        self._last_info_wrap = 0
+        self.update_notes = tk.StringVar(master=self.root)
         self._vector_ready = set()
         self._dpi_images = []
         self._folder_stems = set()
@@ -465,15 +465,9 @@ class Window:
         entry.bind("<Button-3>", popup)
         self.menus.append(menu)
 
-    def _on_info_configure(self, event):
-        target = max(self.px(260), event.width - self.px(6))
-        if abs(target - self._last_info_wrap) >= self.px(24):
-            self._last_info_wrap = target
-            self.info.configure(wraplength=target)
-
     def build_ui(self):
         root = self.root
-        self.viewport = ui_scale.Viewport(root, bg=self.palette()["bg"],
+        self.viewport = ui_scale.Viewport(root, bg=self.palette()["bg"], live_resize=True,
                                           padding=self.space((16, 12, 16, 14)))
         self.viewport.pack(fill="both", expand=True)
         outer = self.viewport.content
@@ -659,11 +653,12 @@ class Window:
             outer,
             textvariable=self.message,
             style="Status.TLabel",
+            # The grid supplies the width. Status text must never set the window minimum.
+            width=1,
             wraplength=self.px(540),
             justify="left",
         )
         self.info.grid(row=5, column=0, columnspan=2, sticky="ew", pady=self.space((2, 10)))
-        self.info.bind("<Configure>", self._on_info_configure)
 
         # Row 6: Bottom action bar
         bottom = ttk.Frame(outer)
@@ -1907,6 +1902,10 @@ class Window:
         self.diag_tree.pack(fill="both", expand=True, pady=self.space((0, 8)))
         self.populate_diag_tree()
 
+        ttk.Label(
+            tab_comp, textvariable=self.update_notes, style="Muted.TLabel",
+            wraplength=self.px(540), justify="left",
+        ).pack(anchor="w")
         self.diag_note_var = tk.StringVar(
             value="Подробности: data/logs/diagnostics.json"
         )
@@ -2222,13 +2221,16 @@ class Window:
             checked_at = None
             with engine.lock(DATA):
                 engine.runtime = candidate.resolve(self.status, check)
-                if check:
+                if check and not candidate.rate_limited:
+                    old_note_count = len(candidate.notes)
                     self.status("Проверяю версию YTFetch…")
                     try:
                         found_release = updater.available()
                         checked_at = time.time()
-                    except Exception:
-                        candidate.notes.append("Проверка YTFetch недоступна")
+                    except RateLimited as e:
+                        candidate.notes.append(str(e))
+                    except Exception as e:
+                        candidate.notes.append(f"Проверка YTFetch недоступна ({update_error(e)})")
                     if (
                         found_release
                         and cfg_auto
@@ -2237,8 +2239,10 @@ class Window:
                         try:
                             updater.stage(found_release, self.status)
                             return None
-                        except Exception:
-                            candidate.notes.append("Обновление YTFetch отложено")
+                        except Exception as e:
+                            candidate.notes.append(f"Обновление YTFetch отложено ({update_error(e)})")
+                    if len(candidate.notes) != old_note_count:
+                        candidate.save_diagnostics()
             return candidate, found_release, checked_at
 
         self.job("setup", setup)
@@ -2367,6 +2371,7 @@ class Window:
                     self.save_settings()
                 self.report_rows = parse_report_rows(candidate.report)
                 self.report_notes = list(candidate.notes)
+                self.update_notes.set("\n".join(self.report_notes))
                 lines = [
                     f"{n}    {v}    ·    {s}" for n, v, s, _ in self.report_rows
                 ]
@@ -2376,7 +2381,7 @@ class Window:
                 self.populate_diag_tree()
                 text = "Все компоненты готовы. Звук сохраняется без перекодирования."
                 if candidate.notes:
-                    text += "\n" + " · ".join(candidate.notes)
+                    text = "Компоненты готовы. Подробности обновлений — в настройках."
                 if self.release:
                     text = (
                         "Доступен YTFetch "

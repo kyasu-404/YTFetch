@@ -6,6 +6,7 @@ import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import engine as e
@@ -18,6 +19,40 @@ from PIL import Image
 
 
 class TestApp(unittest.TestCase):
+    def test_github_rate_limit_stops_checks_and_expires(self):
+        error = HTTPError("https://api.github.com/", 403, "rate limit exceeded",
+                          {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1500"}, None)
+        self.addCleanup(error.close)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(releases, "DATA", Path(tmp)),
+            patch.object(releases.time, "time", return_value=1000) as clock,
+            patch.object(releases, "request", side_effect=error) as request,
+        ):
+            rt = runtime.Runtime("auto")
+            rt.active = {}
+            rt.update(lambda _: None)
+            self.assertTrue(rt.rate_limited)
+            self.assertEqual(len(rt.notes), 1)
+            self.assertIn("HTTP 403", rt.notes[0])
+            with self.assertRaises(releases.RateLimited):
+                updater.available()
+            request.assert_called_once()
+            clock.return_value = 1501
+            request.side_effect = None
+            request.return_value = io.BytesIO(b'{"tag_name":"v1.0.0"}')
+            self.assertIsNone(updater.available())
+            self.assertEqual(request.call_count, 2)
+
+    def test_retry_after_and_non_quota_errors(self):
+        error = HTTPError("https://api.github.com/", 429, "", {"Retry-After": "120"}, None)
+        self.addCleanup(error.close)
+        self.assertEqual(releases._retry_time(error, 1000), 1120)
+        error = HTTPError("https://api.github.com/", 403, "Forbidden", {}, None)
+        self.addCleanup(error.close)
+        self.assertIsNone(releases._retry_time(error, 1000))
+        self.assertEqual(releases.update_error(error), "HTTP 403")
+
     def test_suggestions(self):
         source = dict(
             id="a" * 11,
