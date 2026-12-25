@@ -20,6 +20,7 @@ import engine
 import panels
 import sv_ttk
 import updater
+import ui_scale
 import video
 from PIL import Image, ImageDraw, ImageOps, ImageTk
 from releases import DATA, ROOT, VERSION, Problem, read_json, write_json
@@ -137,12 +138,15 @@ def apply_titlebar(win, dark):
         pass
 
 
-def make_logo_image(bg_hex):
+def make_logo_image(bg_hex, scale=1.0):
     path = Path(__file__).with_name("logo.png")
     with Image.open(path) as src:
         rgba = src.convert("RGBA")
         canvas = Image.new("RGBA", rgba.size, bg_hex)
         flat = Image.alpha_composite(canvas, rgba).convert("RGB")
+        if scale != 1.0:
+            flat = flat.resize(tuple(max(1, ui_scale.px(v, scale)) for v in flat.size),
+                               Image.Resampling.LANCZOS)
         return ImageTk.PhotoImage(flat)
 
 
@@ -155,7 +159,7 @@ def make_cover_image(raw_bytes, size, bg_hex, surface_hex, border_hex, muted_hex
                 )
             mask = Image.new("L", (size, size), 0)
             ImageDraw.Draw(mask).rounded_rectangle(
-                (0, 0, size - 1, size - 1), radius=10, fill=255
+                (0, 0, size - 1, size - 1), radius=max(1, round(10 * size / COVER_SIZE)), fill=255
             )
             canvas = Image.new("RGBA", (size, size), bg_hex)
             canvas.paste(img, (0, 0), mask)
@@ -166,7 +170,7 @@ def make_cover_image(raw_bytes, size, bg_hex, surface_hex, border_hex, muted_hex
     draw = ImageDraw.Draw(canvas)
     draw.rounded_rectangle(
         (1, 1, size - 2, size - 2),
-        radius=10,
+        radius=max(1, round(10 * size / COVER_SIZE)),
         fill=surface_hex,
         outline=border_hex,
         width=1,
@@ -282,16 +286,15 @@ class Window:
         self.diag_note_var = None
         self._last_info_wrap = 0
         self._vector_ready = set()
+        self._dpi_images = []
         self._folder_stems = set()
         self._folder_by_vid = {}
         self._video_occupied = set()
         self._theme_preview = None
-        try:
-            self.dpi_scale = max(
-                1.0, float(self.root.tk.call("tk", "scaling")) / (96.0 / 72.0)
-            )
-        except Exception:
-            self.dpi_scale = 1.0
+        self.root.update_idletasks()
+        self.dpi_scale = ui_scale.scale_for_window(self.root)
+        self.root.tk.call("tk", "scaling", self.dpi_scale * 96 / 72)
+        self.dialog_viewport = None
 
         self.source = tk.StringVar(value="ID YouTube · —")
         self.path = tk.StringVar(value=str(library.music))
@@ -326,6 +329,7 @@ class Window:
             )
         except tk.TclError:
             pass
+        ui_scale.configure_fonts(self.root, self.dpi_scale)
         self.build_ui()
         self._apply_mode_ui(fit=False)
         self.apply_theme()
@@ -343,13 +347,18 @@ class Window:
             self.root.destroy()
             return
         self.root.deiconify()
+        self.root.update_idletasks()
+        ui_scale.clamp_position(self.root, ui_scale.work_area(self.root))
         apply_titlebar(self.root, self.is_dark())
         self.root.after(70, self.poll)
         self.prepare()
         self.root.mainloop()
 
     def px(self, value):
-        return max(1, int(round(value * self.dpi_scale)))
+        return ui_scale.px(value, self.dpi_scale)
+
+    def space(self, value):
+        return ui_scale.dimensions(value, self.dpi_scale)
 
     def is_dark(self):
         if self._theme_preview is not None:
@@ -457,26 +466,28 @@ class Window:
         self.menus.append(menu)
 
     def _on_info_configure(self, event):
-        target = max(260, event.width - 6)
-        if abs(target - self._last_info_wrap) >= 24:
+        target = max(self.px(260), event.width - self.px(6))
+        if abs(target - self._last_info_wrap) >= self.px(24):
             self._last_info_wrap = target
             self.info.configure(wraplength=target)
 
     def build_ui(self):
         root = self.root
-        outer = ttk.Frame(root, padding=(16, 12, 16, 14))
-        outer.pack(fill="both", expand=True)
+        self.viewport = ui_scale.Viewport(root, bg=self.palette()["bg"],
+                                          padding=self.space((16, 12, 16, 14)))
+        self.viewport.pack(fill="both", expand=True)
+        outer = self.viewport.content
         outer.columnconfigure(0, weight=1)
         outer.rowconfigure(3, weight=1)
 
         # Row 0: Header
         top = ttk.Frame(outer)
-        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=self.space((0, 8)))
         self.icon_lbl = ttk.Label(top)
-        self.icon_lbl.pack(side="left", padx=(0, 10))
+        self.icon_lbl.pack(side="left", padx=self.space((0, 10)))
         ttk.Label(top, text="YTFetch", style="Title.TLabel").pack(side="left")
         self.banner_lbl = ttk.Label(top, textvariable=self.banner, style="Badge.TLabel")
-        self.banner_lbl.pack(side="left", padx=(14, 0))
+        self.banner_lbl.pack(side="left", padx=self.space((14, 0)))
         ttk.Button(top, text="Настройки", command=self.options).pack(side="right")
         self.theme_btn = ttk.Button(
             top,
@@ -485,11 +496,11 @@ class Window:
             style="Icon.Toolbutton",
             command=self.toggle_theme_quick,
         )
-        self.theme_btn.pack(side="right", padx=(0, 6))
+        self.theme_btn.pack(side="right", padx=self.space((0, 6)))
 
         # Row 1: Audio / Video mode switcher
         mode_bar = ttk.Frame(outer)
-        mode_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        mode_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=self.space((0, 10)))
         mode_bar.columnconfigure((0, 1), weight=1, uniform="mode")
         self.mode_audio_btn = ttk.Button(
             mode_bar,
@@ -497,34 +508,34 @@ class Window:
             style="SegActive.TButton",
             command=lambda: self.set_media_mode("audio"),
         )
-        self.mode_audio_btn.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.mode_audio_btn.grid(row=0, column=0, sticky="ew", padx=self.space((0, 4)))
         self.mode_video_btn = ttk.Button(
             mode_bar,
             text="Видео",
             style="Seg.TButton",
             command=lambda: self.set_media_mode("video"),
         )
-        self.mode_video_btn.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        self.mode_video_btn.grid(row=0, column=1, sticky="ew", padx=self.space((4, 0)))
 
         # Row 2: Destination folder card (flat grid — zero extra header frame)
-        dest = ttk.Frame(outer, style="Card.TFrame", padding=(14, 10))
-        dest.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        dest = ttk.Frame(outer, style="Card.TFrame", padding=self.space((14, 10)))
+        dest.grid(row=2, column=0, columnspan=2, sticky="ew", pady=self.space((0, 10)))
         dest.columnconfigure(0, weight=1)
         ttk.Label(dest, text="Папка сохранения", style="CardSection.TLabel").grid(
-            row=0, column=0, sticky="w", pady=(0, 6)
+            row=0, column=0, sticky="w", pady=self.space((0, 6))
         )
         ttk.Label(dest, textvariable=self.count_var, style="CardMuted.TLabel").grid(
-            row=0, column=1, columnspan=2, sticky="e", pady=(0, 6)
+            row=0, column=1, columnspan=2, sticky="e", pady=self.space((0, 6))
         )
         self.folder = ttk.Combobox(
             dest, textvariable=self.path, state="readonly", width=44
         )
-        self.folder.grid(row=1, column=0, sticky="ew", padx=(0, 8))
+        self.folder.grid(row=1, column=0, sticky="ew", padx=self.space((0, 8)))
         self.folder.bind(
             "<<ComboboxSelected>>", lambda _e: self.change(self.path.get())
         )
         self.choose_btn = ttk.Button(dest, text="Выбрать…", command=self.choose)
-        self.choose_btn.grid(row=1, column=1, padx=(0, 6))
+        self.choose_btn.grid(row=1, column=1, padx=self.space((0, 6)))
         self.reset_dir_btn = ttk.Button(
             dest,
             text="Сбросить",
@@ -539,14 +550,14 @@ class Window:
         body.columnconfigure(0, weight=1)
         body.rowconfigure(0, weight=1)
 
-        card = ttk.Frame(body, style="Card.TFrame", padding=(16, 12))
+        card = ttk.Frame(body, style="Card.TFrame", padding=self.space((16, 12)))
         card.grid(row=0, column=0, sticky="nsew")
         card.columnconfigure(0, weight=1)
 
         # URL input (dedicated row so entry stretches right up to ✕ and Вставить)
         ttk.Label(
             card, text="Ссылка на YouTube или YouTube Music", style="CardField.TLabel"
-        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 5))
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=self.space((0, 5)))
         url_row = ttk.Frame(card, style="CardInner.TFrame")
         url_row.grid(row=1, column=0, columnspan=3, sticky="ew")
         url_row.columnconfigure(0, weight=1)
@@ -562,30 +573,30 @@ class Window:
             style="CardIcon.Toolbutton",
             command=self.clear_url,
         )
-        self.clear_btn.grid(row=0, column=1, padx=(6, 4))
+        self.clear_btn.grid(row=0, column=1, padx=self.space((6, 4)))
         self.paste_btn = ttk.Button(url_row, text="Вставить", command=self.paste)
         self.paste_btn.grid(row=0, column=2)
 
         # Preview strip
         preview_box = ttk.Frame(card, style="CardInner.TFrame")
-        preview_box.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(10, 10))
+        preview_box.grid(row=2, column=0, columnspan=3, sticky="ew", pady=self.space((10, 10)))
         preview_box.columnconfigure(1, weight=1)
         self.cover_lbl = ttk.Label(preview_box, style="CardMuted.TLabel")
-        self.cover_lbl.grid(row=0, column=0, rowspan=3, sticky="nw", padx=(0, 12))
+        self.cover_lbl.grid(row=0, column=0, rowspan=3, sticky="nw", padx=self.space((0, 12)))
         self.meta_lbl = ttk.Label(
             preview_box,
             textvariable=self.meta_var,
             style="CardMuted.TLabel",
             wraplength=self.px(390),
         )
-        self.meta_lbl.grid(row=0, column=1, sticky="w", pady=(2, 2))
+        self.meta_lbl.grid(row=0, column=1, sticky="w", pady=self.space((2, 2)))
         self.file_lbl = ttk.Label(
             preview_box,
             textvariable=self.file_var,
             style="CardMuted.TLabel",
             wraplength=self.px(390),
         )
-        self.file_lbl.grid(row=1, column=1, sticky="w", pady=(0, 2))
+        self.file_lbl.grid(row=1, column=1, sticky="w", pady=self.space((0, 2)))
         self.dup_lbl = ttk.Label(
             preview_box,
             textvariable=self.dup_var,
@@ -637,21 +648,21 @@ class Window:
         self.bar = ttk.Progressbar(
             outer, orient="horizontal", mode="indeterminate", maximum=100
         )
-        self.bar.grid(row=4, column=0, sticky="ew", pady=(14, 4))
+        self.bar.grid(row=4, column=0, sticky="ew", pady=self.space((14, 4)))
         self.pct_lbl = ttk.Label(
             outer, textvariable=self.pct_var, style="Muted.TLabel", width=5, anchor="e"
         )
-        self.pct_lbl.grid(row=4, column=1, padx=(8, 0), pady=(14, 4))
+        self.pct_lbl.grid(row=4, column=1, padx=self.space((8, 0)), pady=self.space((14, 4)))
 
         # Row 5: Status line
         self.info = ttk.Label(
             outer,
             textvariable=self.message,
             style="Status.TLabel",
-            wraplength=540,
+            wraplength=self.px(540),
             justify="left",
         )
-        self.info.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(2, 10))
+        self.info.grid(row=5, column=0, columnspan=2, sticky="ew", pady=self.space((2, 10)))
         self.info.bind("<Configure>", self._on_info_configure)
 
         # Row 6: Bottom action bar
@@ -666,7 +677,7 @@ class Window:
             style="Toolbutton",
             command=self.reveal_or_open_file,
         )
-        self.reveal_btn.pack(side="left", padx=(6, 0))
+        self.reveal_btn.pack(side="left", padx=self.space((6, 0)))
         self.submit = ttk.Button(
             bottom,
             text="Добавить трек",
@@ -675,7 +686,7 @@ class Window:
         )
         self.submit.pack(side="right")
         self.cancel_btn = ttk.Button(bottom, text="Отмена", command=self.cancel_job)
-        self.cancel_btn.pack(side="right", padx=(0, 8))
+        self.cancel_btn.pack(side="right", padx=self.space((0, 8)))
 
         root.bind("<Control-Return>", lambda _e: self.primary_action())
         root.bind("<Escape>", lambda _e: self.cancel_job())
@@ -834,11 +845,17 @@ class Window:
         dark = resolved == "dark"
         sv_ttk.set_theme(resolved, self.root)
         theme_name = f"sun-valley-{resolved}"
+        new_theme = theme_name not in self._vector_ready
         self._install_fast_vector_elements(theme_name)
+        if new_theme:
+            ui_scale.scale_indicators(self.root, self.style, resolved, self.dpi_scale,
+                                      self._dpi_images)
 
         p = self.palette()
         st = self.style
         self.root.configure(bg=p["bg"])
+        self.viewport.set_background(p["bg"])
+        ui_scale.configure_fonts(self.root, self.dpi_scale)
 
         # Base canvas & cards
         st.configure(
@@ -878,7 +895,7 @@ class Window:
             bordercolor=p["entry_border"],
             lightcolor=p["entry_bg"],
             darkcolor=p["entry_border"],
-            padding=(8, 6),
+            padding=self.space((8, 6)),
         )
         st.map(
             "TEntry",
@@ -912,7 +929,7 @@ class Window:
             bordercolor=p["entry_border"],
             lightcolor=p["entry_bg"],
             darkcolor=p["entry_border"],
-            padding=(8, 5),
+            padding=self.space((8, 5)),
         )
         st.map(
             "TCombobox",
@@ -941,7 +958,7 @@ class Window:
             bordercolor=p["btn_border"],
             lightcolor=p["btn_border"],
             darkcolor=p["btn_border"],
-            padding=(12, 6),
+            padding=self.space((12, 6)),
             anchor="center",
         )
         st.map(
@@ -977,7 +994,7 @@ class Window:
             lightcolor=p["accent_bg"],
             darkcolor=p["accent_bg"],
             font="SunValleyBodyStrongFont",
-            padding=(16, 6),
+            padding=self.space((16, 6)),
             anchor="center",
         )
         st.map(
@@ -1008,7 +1025,7 @@ class Window:
             lightcolor=p["card_border"],
             darkcolor=p["card_border"],
             font="SunValleyBodyFont",
-            padding=(12, 6),
+            padding=self.space((12, 6)),
             anchor="center",
         )
         st.map(
@@ -1036,7 +1053,7 @@ class Window:
             lightcolor=p["accent_bg"],
             darkcolor=p["accent_bg"],
             font="SunValleyBodyStrongFont",
-            padding=(12, 6),
+            padding=self.space((12, 6)),
             anchor="center",
         )
         st.map(
@@ -1067,7 +1084,7 @@ class Window:
                 bordercolor=base_bg,
                 lightcolor=base_bg,
                 darkcolor=base_bg,
-                padding=pad,
+                padding=self.space(pad),
                 anchor="center",
             )
             st.map(
@@ -1116,10 +1133,15 @@ class Window:
             pbarrelief="flat",
             troughrelief="flat",
             borderwidth=0,
-            padding=0,
-            thickness=5,
+            padding=self.space(0),
+            thickness=self.px(5),
         )
-        st.configure("TProgressbar", thickness=5)
+        st.configure("TProgressbar", thickness=self.px(5))
+        st.configure("TCheckbutton", padding=self.px(4))
+        st.configure("TRadiobutton", padding=self.px(4))
+        st.configure("TNotebook.Tab", padding=self.space((8, 4)))
+        line = int(self.root.tk.call("font", "metrics", "SunValleyBodyFont", "-linespace"))
+        st.configure("Treeview", rowheight=max(self.px(27), line + self.px(8)))
 
         # Typography styles (window bg vs card bg)
         st.configure(
@@ -1233,10 +1255,11 @@ class Window:
         )
 
         self.theme_btn.configure(text="☀" if dark else "🌙")
-        self.icon = make_logo_image(p["bg"])
+        self.icon = make_logo_image(p["bg"], self.dpi_scale)
         self.icon_lbl.configure(image=self.icon)
         # Style Combobox popdown Listbox (since tk_setPalette is disabled)
         for opt, val in [
+            ("*TCombobox*Listbox.font", "SunValleyBodyFont"),
             ("*TCombobox*Listbox.background", p["menu_bg"]),
             ("*TCombobox*Listbox.foreground", p["ink"]),
             ("*TCombobox*Listbox.selectBackground", p["accent_bg"]),
@@ -1250,6 +1273,7 @@ class Window:
             self.root.tk.call(
                 f"{popdown}.f.l",
                 "configure",
+                "-font", "SunValleyBodyFont",
                 "-background",
                 p["menu_bg"],
                 "-foreground",
@@ -1265,6 +1289,7 @@ class Window:
         for menu in self.menus:
             try:
                 menu.configure(
+                    font="SunValleyBodyFont",
                     bg=p["menu_bg"],
                     fg=p["ink"],
                     activebackground=p["accent_bg"],
@@ -1278,34 +1303,16 @@ class Window:
             apply_titlebar(self.root, dark)
         if self.dialog and self.dialog.winfo_exists():
             self.dialog.configure(bg=p["bg"])
+            if self.dialog_viewport is not None:
+                self.dialog_viewport.set_background(p["bg"])
+                self.dialog_viewport.fit(self.dpi_scale, preserve=True)
             if not self.hidden:
                 apply_titlebar(self.dialog, dark)
         self.fit_window(preserve_user_width=preserve_user_width)
 
     def fit_window(self, preserve_user_width=False):
-        self.root.update_idletasks()
-        req_w = max(self.px(580), self.root.winfo_reqwidth())
-        req_h = self.root.winfo_reqheight()
-        self.root.minsize(req_w, req_h)
-        if self.hidden:
-            return
-        try:
-            if self.root.wm_state() == "zoomed":
-                return
-        except tk.TclError:
-            pass
-        cur_w = self.root.winfo_width()
-        cur_h = self.root.winfo_height()
-        target_w = max(req_w, cur_w) if preserve_user_width and cur_w > 1 else req_w
-        target_h = max(req_h, cur_h) if preserve_user_width and cur_h > 1 else req_h
-        x = self.root.winfo_x()
-        y = self.root.winfo_y()
-        screen_w = self.root.winfo_screenwidth()
-        right = screen_w - target_w - 20
-        if x > right and x < screen_w:
-            self.root.geometry(f"{target_w}x{target_h}+{max(0, right)}+{max(0, y)}")
-        else:
-            self.root.geometry(f"{target_w}x{target_h}")
+        self.viewport.fit(self.dpi_scale, minimum_width=self.px(580),
+                          preserve=preserve_user_width)
 
     def save_settings(self):
         if self.hidden:
@@ -1763,6 +1770,8 @@ class Window:
             f"YTFetch {VERSION}",
             f"Режим: {self.settings.get('mode', 'auto')}",
             f"Тема: {self.settings.get('theme', 'system')}",
+            f"Масштаб интерфейса при запуске: {self.dpi_scale:.0%} "
+            f"({self.dpi_scale * 96:.0f} DPI, Tk {self.root.tk.call('package', 'provide', 'Tk')})",
             "",
         ]
         if self.report_rows:
@@ -1790,25 +1799,27 @@ class Window:
             win.withdraw()
         win.title("Настройки YTFetch")
         win.transient(self.root)
-        win.resizable(False, False)
+        win.resizable(True, True)
         win.configure(bg=self.palette()["bg"])
         try:
             win.iconbitmap(str(Path(__file__).with_name("app.ico")))
         except tk.TclError:
             pass
 
-        shell = ttk.Frame(win, padding=(16, 14, 16, 14))
-        shell.pack(fill="both", expand=True)
+        view = self.dialog_viewport = ui_scale.Viewport(win, bg=self.palette()["bg"],
+                                                         padding=self.space((16, 14, 16, 14)))
+        view.pack(fill="both", expand=True)
+        shell = view.content
 
         notebook = ttk.Notebook(shell)
         notebook.pack(fill="both", expand=True)
 
         # Tab 1: General
-        tab_general = ttk.Frame(notebook, padding=(14, 12))
+        tab_general = ttk.Frame(notebook, padding=self.space((14, 12)))
         notebook.add(tab_general, text="Основные")
 
         ttk.Label(tab_general, text="Тема оформления", style="Field.TLabel").pack(
-            anchor="w", pady=(0, 6)
+            anchor="w", pady=self.space((0, 6))
         )
         theme_var = tk.StringVar(
             value=self.settings.get(
@@ -1816,7 +1827,7 @@ class Window:
             )
         )
         theme_row = ttk.Frame(tab_general)
-        theme_row.pack(fill="x", pady=(0, 12))
+        theme_row.pack(fill="x", pady=self.space((0, 12)))
 
         def preview_theme():
             self._theme_preview = theme_var.get()
@@ -1829,11 +1840,11 @@ class Window:
                 variable=theme_var,
                 value=code,
                 command=preview_theme,
-            ).pack(side="left", padx=(0, 14))
+            ).pack(side="left", padx=self.space((0, 14)))
 
-        ttk.Separator(tab_general).pack(fill="x", pady=(0, 10))
+        ttk.Separator(tab_general).pack(fill="x", pady=self.space((0, 10)))
         ttk.Label(tab_general, text="Поведение и обновления", style="Field.TLabel").pack(
-            anchor="w", pady=(0, 6)
+            anchor="w", pady=self.space((0, 6))
         )
         flags = {}
         for key, text in [
@@ -1843,11 +1854,11 @@ class Window:
         ]:
             flags[key] = tk.BooleanVar(value=bool(self.settings.get(key, DEFAULTS[key])))
             ttk.Checkbutton(tab_general, text=text, variable=flags[key]).pack(
-                anchor="w", pady=3
+                anchor="w", pady=self.space(3)
             )
 
         upd_row = ttk.Frame(tab_general)
-        upd_row.pack(fill="x", pady=(12, 0))
+        upd_row.pack(fill="x", pady=self.space((12, 0)))
         ttk.Button(
             upd_row, text="Проверить обновления", command=lambda: save("update")
         ).pack(side="left")
@@ -1860,24 +1871,24 @@ class Window:
             ).pack(side="right")
 
         # Tab 2: Components & Diagnostics
-        tab_comp = ttk.Frame(notebook, padding=(14, 12))
+        tab_comp = ttk.Frame(notebook, padding=self.space((14, 12)))
         notebook.add(tab_comp, text="Компоненты и диагностика")
 
         ttk.Label(tab_comp, text="Источники компонентов", style="Field.TLabel").pack(
-            anchor="w", pady=(0, 4)
+            anchor="w", pady=self.space((0, 4))
         )
         mode = tk.StringVar(value=self.settings["mode"])
         mode_row = ttk.Frame(tab_comp)
-        mode_row.pack(fill="x", pady=(0, 4))
+        mode_row.pack(fill="x", pady=self.space((0, 4)))
         for code, text in MODES.items():
             ttk.Radiobutton(mode_row, text=text, variable=mode, value=code).pack(
-                side="left", padx=(0, 12)
+                side="left", padx=self.space((0, 12))
             )
         ttk.Label(
             tab_comp,
             text="Авто · локальные → системные → установка рядом с EXE",
             style="Muted.TLabel",
-        ).pack(anchor="w", pady=(0, 10))
+        ).pack(anchor="w", pady=self.space((0, 10)))
 
         self.diag_tree = ttk.Treeview(
             tab_comp,
@@ -1893,7 +1904,7 @@ class Window:
         self.diag_tree.column("ver", width=self.px(110), stretch=False)
         self.diag_tree.column("src", width=self.px(110), stretch=False)
         self.diag_tree.column("path", width=self.px(230), stretch=True)
-        self.diag_tree.pack(fill="both", expand=True, pady=(0, 8))
+        self.diag_tree.pack(fill="both", expand=True, pady=self.space((0, 8)))
         self.populate_diag_tree()
 
         self.diag_note_var = tk.StringVar(
@@ -1901,7 +1912,7 @@ class Window:
         )
         ttk.Label(
             tab_comp, textvariable=self.diag_note_var, style="Muted.TLabel"
-        ).pack(anchor="w", pady=(0, 8))
+        ).pack(anchor="w", pady=self.space((0, 8)))
 
         comp_btns = ttk.Frame(tab_comp)
         comp_btns.pack(fill="x")
@@ -1921,11 +1932,11 @@ class Window:
         dialog_msg_lbl = ttk.Label(
             shell, textvariable=dialog_msg, style="BadgeErr.TLabel"
         )
-        dialog_msg_lbl.pack(fill="x", pady=(8, 0))
+        dialog_msg_lbl.pack(fill="x", pady=self.space((8, 0)))
         dialog_msg_lbl.pack_forget()
 
         foot = ttk.Frame(shell)
-        foot.pack(fill="x", pady=(10, 0))
+        foot.pack(fill="x", pady=self.space((10, 0)))
         ttk.Label(foot, text="YTFetch " + VERSION, style="Muted.TLabel").pack(
             side="left"
         )
@@ -1940,7 +1951,7 @@ class Window:
                 dialog_msg.set(
                     "Настройки можно сохранить после завершения текущей операции."
                 )
-                dialog_msg_lbl.pack(fill="x", pady=(8, 0), before=foot)
+                dialog_msg_lbl.pack(fill="x", pady=self.space((8, 0)), before=foot)
                 return
             changed = mode.get() != self.settings["mode"]
             self._theme_preview = None
@@ -1962,14 +1973,16 @@ class Window:
             foot, text="Сохранить", style="Accent.TButton", command=lambda: save("save")
         ).pack(side="right")
         ttk.Button(foot, text="Отмена", command=close_without_saving).pack(
-            side="right", padx=(0, 8)
+            side="right", padx=self.space((0, 8))
         )
         win.protocol("WM_DELETE_WINDOW", close_without_saving)
         win.bind("<Escape>", lambda _e: close_without_saving())
 
+        view.fit(self.dpi_scale)
         if not self.hidden:
             win.deiconify()
             win.update()
+            ui_scale.clamp_position(win, ui_scale.work_area(win))
             apply_titlebar(win, self.is_dark())
             win.grab_set()
 
@@ -2488,13 +2501,7 @@ def load_settings():
 def main():
     if getattr(sys, "frozen", False):
         ctypes.windll.kernel32.SetDllDirectoryW(None)
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    except Exception:
-        try:
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)
-        except Exception:
-            pass
+    ui_scale.enable_system_dpi()
     if sys.argv[1:] == ["--apply-update"]:
         return updater.apply()
     if sys.argv[1:] == ["--smoke-test"]:
