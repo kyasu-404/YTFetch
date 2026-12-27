@@ -55,13 +55,15 @@ impl App {
             .area(egui::Modal::default_area(id).default_size(size))
             .frame(egui::Frame::window(&ctx.style()).inner_margin(16))
             .show(ctx, |ui| {
-                ui.set_width((size.x - 64.).clamp(250., 670.));
+                let width = (size.x - 64.).clamp(250., 670.);
+                const MIN_CONTENT_WIDTH: f32 = 510.;
+                ui.set_width(width);
                 ui.set_max_height((size.y - 64.).max(100.));
-                egui::ScrollArea::both()
+                egui::ScrollArea::new([width < MIN_CONTENT_WIDTH, true])
                     .auto_shrink([false, true])
                     .max_height((size.y - 64.).max(100.))
                     .show(ui, |ui| {
-                        ui.set_min_width(510.);
+                        ui.set_min_width(MIN_CONTENT_WIDTH);
                         ui.horizontal(|ui| {
                             ui.heading("Настройки");
                             ui.weak(format!("YTFetch {VERSION}"));
@@ -82,20 +84,23 @@ impl App {
                                     ("light", "Светлая"),
                                     ("dark", "Тёмная"),
                                 ] {
-                                    ui.radio_value(&mut draft.theme, code.into(), name);
+                                    radio(ui, &mut draft.theme, code, name);
                                 }
                             });
                             ui.separator();
                             ui.strong("Поведение и обновления");
-                            ui.checkbox(
+                            checkbox(
+                                ui,
                                 &mut draft.remember_dir,
                                 "Запоминать последнюю папку сохранения",
                             );
-                            ui.checkbox(
+                            checkbox(
+                                ui,
                                 &mut draft.updates,
                                 "Ежедневно проверять версии и обновлять локальные компоненты",
                             );
-                            ui.checkbox(
+                            checkbox(
+                                ui,
                                 &mut draft.auto_install,
                                 "Автоматически устанавливать новые версии YTFetch",
                             );
@@ -127,10 +132,7 @@ impl App {
                         ui.separator();
                         ui.horizontal(|ui| {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .add_enabled(!self.busy(), primary(ui, "Сохранить"))
-                                    .clicked()
-                                {
+                                if primary(ui, !self.busy(), "Сохранить").clicked() {
                                     action = Some(Action::Save);
                                 }
                                 if ui.button("Отмена").clicked() {
@@ -165,12 +167,13 @@ impl App {
         ui.strong("Источники компонентов");
         ui.horizontal_wrapped(|ui| {
             for (code, label) in runtime::MODES {
-                ui.radio_value(&mut d.draft.mode, code.into(), label);
+                radio(ui, &mut d.draft.mode, code, label);
             }
         });
         ui.weak("Авто · локальные → системные → установка рядом с EXE");
         ui.separator();
         if let Some(rt) = &self.runtime {
+            let path_width = (ui.available_width() - 318.).clamp(140., 240.);
             egui::Grid::new("diagnostics")
                 .striped(true)
                 .min_col_width(74.)
@@ -190,7 +193,7 @@ impl App {
                         ui.label(version.split("-essentials").next().unwrap_or(version))
                             .on_hover_text(version);
                         ui.label(source);
-                        ui.add_sized([240., 22.], egui::Label::new(path).truncate())
+                        ui.add_sized([path_width, 22.], egui::Label::new(path).truncate())
                             .on_hover_text(path);
                         ui.end_row();
                     }

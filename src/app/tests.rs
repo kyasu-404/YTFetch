@@ -347,3 +347,154 @@ fn preview_fills_the_square_without_stretching() {
         );
     }
 }
+
+#[test]
+fn switching_media_does_not_request_a_window_resize() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, Settings::from_json(Value::Null), None, true);
+    app.fit = false; // Initial window layout has finished.
+    for advanced in [false, true] {
+        app.form.advanced = advanced;
+        for video in [true, false] {
+            app.switch(video);
+            assert_eq!(app.settings.video(), video);
+            assert!(!app.fit);
+        }
+    }
+}
+
+fn settings_frame(
+    app: &mut App,
+    ctx: &Context,
+    width: f32,
+    scale: f32,
+    pointer: egui::Pos2,
+) -> egui::FullOutput {
+    let mut input = egui::RawInput {
+        predicted_dt: 0.1,
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(scale);
+    input.screen_rect = Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(width, 760.),
+    ));
+    input.events.push(egui::Event::PointerMoved(pointer));
+    // Let the modal finish sizing and centering.
+    for _ in 0..4 {
+        let _ = ctx.run(input.clone(), |ctx| app.draw(ctx));
+    }
+    ctx.run(input, |ctx| app.draw(ctx))
+}
+
+fn button_rect<'a>(output: &'a egui::FullOutput, label: &str) -> &'a egui::epaint::RectShape {
+    let center = output
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("Missing {label}"));
+    output
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.rect.contains(center) && r.rect.height() < 45. => Some(r),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("Missing frame for {label}"))
+}
+
+#[test]
+fn settings_tabs_have_hover_feedback() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, Settings::from_json(Value::Null), None, true);
+    for theme in ["dark", "light"] {
+        app.settings.theme = theme.into();
+        app.dialog = Some(options::Dialog::new(&app.settings));
+        let out = settings_frame(&mut app, &ctx, 838., 1.25, egui::Pos2::ZERO);
+        for label in ["Компоненты и диагностика", "Основные"] {
+            let button = button_rect(&out, label);
+            let hover = settings_frame(&mut app, &ctx, 838., 1.25, button.rect.center());
+            assert_ne!(
+                button.fill,
+                button_rect(&hover, label).fill,
+                "{theme} {label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn settings_actions_have_matching_corners_and_height() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, Settings::from_json(Value::Null), None, true);
+    app.dialog = Some(options::Dialog::new(&app.settings));
+    let out = settings_frame(&mut app, &ctx, 838., 1.25, egui::Pos2::ZERO);
+    let cancel = button_rect(&out, "Отмена");
+    let save = button_rect(&out, "Сохранить");
+    assert_eq!(save.corner_radius, cancel.corner_radius);
+    assert!((save.rect.height() - cancel.rect.height()).abs() < 1.);
+}
+
+#[test]
+fn settings_fit_without_a_horizontal_bar() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, Settings::from_json(Value::Null), None, true);
+    let mut rt = Runtime::default();
+    rt.report.insert(
+        "ffmpeg".into(),
+        format!("8.1.1 · В системе · {}", "Folder".repeat(60)),
+    );
+    app.runtime = Some(rt);
+    for tab in [0, 1] {
+        let mut d = options::Dialog::new(&app.settings);
+        d.tab = tab;
+        app.dialog = Some(d);
+        for width in [838., MIN_SIZE.x] {
+            for scale in [1.25, 1., 1.5, 2.] {
+                let out = settings_frame(&mut app, &ctx, width, scale, egui::Pos2::ZERO);
+                let save = button_rect(&out, "Сохранить");
+                for s in &out.shapes {
+                    if let egui::Shape::Rect(r) = &s.shape {
+                        let rect = r.rect;
+                        assert!(
+                            !(rect.width() > 400.
+                                && rect.height() < 14.
+                                && (rect.bottom() - save.rect.bottom()).abs() < 10.),
+                            "bar over save {rect:?} at {width} {scale} tab {tab}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_settings_use_the_theme_accent() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, Settings::from_json(Value::Null), None, true);
+    for theme in ["dark", "light"] {
+        app.settings.theme = theme.into();
+        app.dialog = Some(options::Dialog::new(&app.settings));
+        let out = settings_frame(&mut app, &ctx, 838., 1.25, egui::Pos2::ZERO);
+        let blue = button_rect(&out, "Сохранить").fill;
+        let checked = out
+            .shapes
+            .iter()
+            .filter(|s| {
+                matches!(&s.shape, egui::Shape::Rect(r)
+                if r.fill == blue && r.rect.width() < 25. && r.rect.width() == r.rect.height())
+            })
+            .count();
+        assert_eq!(checked, 2);
+    }
+}

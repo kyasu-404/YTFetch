@@ -84,17 +84,54 @@ pub(super) fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
             body(ui);
         });
 }
-pub(super) fn primary(ui: &Ui, text: &str) -> Button<'static> {
-    let ink = if ui.visuals().dark_mode {
-        Color::BLACK
-    } else {
-        Color::WHITE
-    };
-    Button::new(RichText::new(text.to_owned()).strong().color(ink))
-        .fill(accent(ui))
-        .stroke(Stroke::NONE)
-        .min_size(egui::vec2(145., 34.))
-        .corner_radius(6)
+// Set all three interaction states locally. A fixed Button::fill would mask hover.
+fn accent_style(ui: &mut Ui) {
+    let dark = ui.visuals().dark_mode;
+    let base = accent(ui);
+    let w = &mut ui.visuals_mut().widgets;
+    for (state, fill) in [
+        (&mut w.inactive, base),
+        (&mut w.hovered, rgb(if dark { 0x64cbff } else { 0x186ec0 })),
+        (&mut w.active, rgb(if dark { 0x3bb0ec } else { 0x00529e })),
+    ] {
+        state.bg_fill = fill;
+        state.weak_bg_fill = fill;
+        state.bg_stroke = Stroke::NONE;
+        state.fg_stroke = Stroke::new(1.5_f32, if dark { Color::BLACK } else { Color::WHITE });
+    }
+}
+
+pub(super) fn primary(ui: &mut Ui, enabled: bool, text: &str) -> egui::Response {
+    ui.scope(|ui| {
+        accent_style(ui);
+        ui.add_enabled(enabled, Button::new(text).min_size(egui::vec2(145., 0.)))
+    })
+    .inner
+}
+
+fn choice_label(ui: &mut Ui, selected: bool, label: &str) -> RichText {
+    let ink = ui.visuals().text_color();
+    ui.spacing_mut().icon_width = 19.;
+    ui.spacing_mut().icon_width_inner = 12.;
+    if selected {
+        accent_style(ui);
+    }
+    RichText::new(label).color(ink)
+}
+
+pub(super) fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> egui::Response {
+    ui.scope(|ui| {
+        let text = choice_label(ui, *checked, label);
+        ui.checkbox(checked, text)
+    })
+    .inner
+}
+
+pub(super) fn radio(ui: &mut Ui, value: &mut String, option: &str, label: &str) {
+    ui.scope(|ui| {
+        let text = choice_label(ui, value == option, label);
+        ui.radio_value(value, option.into(), text);
+    });
 }
 pub(super) fn badge(ui: &mut Ui, text: &str, tone: Tone) {
     let ink = if tone == Tone::Normal {
@@ -191,24 +228,11 @@ pub(super) fn segmented(ui: &mut Ui, labels: [&str; 2], current: usize) -> Optio
     let mut clicked = None;
     ui.columns(2, |cols| {
         for (i, col) in cols.iter_mut().enumerate() {
-            let active = i == current;
-            let button = if active && col.visuals().dark_mode {
-                Button::new(RichText::new(labels[i]).strong().color(Color::BLACK))
-                    .fill(accent(col))
-                    .stroke(Stroke::NONE)
-            } else if active {
-                Button::new(RichText::new(labels[i]).strong().color(accent(col)))
-                    .fill(col.visuals().window_fill)
-                    .stroke(Stroke::new(1.3_f32, accent(col)))
-            } else if col.visuals().dark_mode {
-                Button::new(labels[i])
-                    .fill(col.visuals().window_fill)
-                    .stroke(Stroke::NONE)
-            } else {
-                Button::new(labels[i])
-            };
+            if i == current {
+                accent_style(col);
+            }
             if col
-                .add_sized([col.available_width(), 34.], button.corner_radius(7))
+                .add_sized([col.available_width(), 34.], Button::new(labels[i]))
                 .clicked()
             {
                 clicked = Some(i);

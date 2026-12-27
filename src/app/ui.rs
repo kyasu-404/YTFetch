@@ -475,9 +475,7 @@ impl App {
         self.tag_label(ui, "ARTIST", "Исполнитель");
         self.tag_field(ui, "ARTIST", false);
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .checkbox(&mut self.form.advanced, "Дополнительные теги")
-                .changed()
+            if checkbox(ui, &mut self.form.advanced, "Дополнительные теги").changed()
             {
                 self.fit = true;
             }
@@ -729,8 +727,7 @@ impl App {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (label, enabled) = self.button();
-                if ui
-                    .add_enabled(enabled, primary(ui, label))
+                if primary(ui, enabled, label)
                     .on_hover_text("Ctrl+Enter")
                     .clicked()
                 {

@@ -291,7 +291,6 @@ impl App {
         self.settings.media_mode = if video { "video" } else { "audio" }.into();
         self.save();
         self.scan();
-        self.fit = true;
     }
     fn busy(&self) -> bool {
         self.worker.is_some()
