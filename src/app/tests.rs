@@ -67,16 +67,42 @@ fn temporary_choice_never_replaces_preferences() {
 }
 
 #[test]
-fn track_count_plural_rules() {
-    for (count, label) in [
-        (0, "0 треков"),
-        (1, "1 трек"),
-        (11, "11 треков"),
-        (22, "22 трека"),
-        (114, "114 треков"),
+fn audio_shows_one_stage_and_finishes_with_only_the_filename() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, Settings::from_json(Value::Null), None, true);
+    let task = Task::default();
+    let (tx, result) = mpsc::channel();
+    app.worker = Some(Worker {
+        task: task.clone(),
+        job: Job::Audio,
+        result,
+    });
+    for stage in [
+        "Загрузка аудио и обложки…",
+        "Запись тегов…",
+        "Сохранение трека…",
     ] {
-        assert_eq!(track_count(count), label);
+        task.status(stage);
+        app.poll(&ctx);
+        assert_eq!(app.message, stage);
+        assert!(app.tone == Tone::Normal);
     }
+    tx.send(Ok(Outcome::Added(audio::Imported {
+        file: "Тест.opus".into(),
+        summary: audio::Summary::default(),
+        csv_ok: true,
+    })))
+    .unwrap();
+    app.poll(&ctx);
+    assert_eq!(app.message, "Добавлено · Тест.opus");
+    assert!(app.tone == Tone::Good);
+    assert_eq!(app.saved[0], Some(app.folder().join("Тест.opus")));
+    let out = ctx.run(Default::default(), |ctx| app.draw(ctx));
+    assert!(
+        !out.shapes.iter().any(
+            |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().ends_with(" треков"))
+        )
+    );
 }
 
 #[test]

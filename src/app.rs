@@ -107,16 +107,6 @@ impl Form {
     }
 }
 
-fn track_count(n: usize) -> String {
-    let word = match (n % 100, n % 10) {
-        (11..=14, _) => "треков",
-        (_, 1) => "трек",
-        (_, 2..=4) => "трека",
-        _ => "треков",
-    };
-    format!("{n} {word}")
-}
-
 mod options;
 mod ui;
 mod widgets;
@@ -136,7 +126,7 @@ enum Outcome {
     Ready(Box<Runtime>, Option<Option<Value>>),
     Restart,
     Preview(Snapshot, Option<image::RgbaImage>),
-    Added(Value, usize, bool),
+    Added(audio::Imported),
     Video(VideoResult),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -176,6 +166,7 @@ struct App {
     default_dir: PathBuf,
     saved: [Option<PathBuf>; 2],
     library: audio::Summary,
+    csv_pending: bool,
     videos: (HashSet<String>, usize),
     pending: Option<Instant>,
     worker: Option<Worker>,
@@ -221,6 +212,7 @@ impl App {
             release: None,
             saved: [None, None],
             library: Default::default(),
+            csv_pending: false,
             videos: Default::default(),
             pending: None,
             worker: None,
@@ -280,6 +272,9 @@ impl App {
         }
         self.settings.remember(&path);
         let idx = self.index();
+        if !self.settings.video() && self.folders[idx] != path {
+            self.csv_pending = false;
+        }
         self.folders[idx] = path;
         self.save();
         self.scan();
@@ -444,17 +439,11 @@ impl App {
                 }
             };
             let snap = form.snapshot.clone();
+            self.note(Tone::Normal, "Подготовка загрузки…");
             self.start(Job::Audio, move |task| {
-                let (row, count, ok) = audio::Library::new(&folder).add(
-                    &mut rt,
-                    &url,
-                    &title,
-                    &artist,
-                    &edits,
-                    snap.as_ref(),
-                    task,
-                )?;
-                Ok(Outcome::Added(row, count, ok))
+                audio::Library::new(&folder)
+                    .add(&mut rt, &url, &title, &artist, &edits, snap.as_ref(), task)
+                    .map(Outcome::Added)
             });
         }
     }
@@ -592,22 +581,13 @@ impl App {
                     );
                 }
             }
-            Outcome::Added(row, count, ok) => {
-                let file = row["file"].as_str().unwrap_or_default();
-                self.saved[0] = Some(self.folders[0].join(file));
+            Outcome::Added(imported) => {
+                self.saved[0] = Some(self.folders[0].join(&imported.file));
                 self.form.url.clear();
                 self.link_changed();
-                self.scan();
-                let mut msg = format!(
-                    "Добавлено · {file}\n{} · {} · В папке {}",
-                    row["codec"].as_str().unwrap_or_default().to_uppercase(),
-                    row["cover"].as_str().unwrap_or_default(),
-                    track_count(count)
-                );
-                if !ok {
-                    msg.push_str("\nЗакройте tracks.csv для обновления таблицы.");
-                }
-                self.note(Tone::Good, msg);
+                self.library = imported.summary;
+                self.csv_pending = !imported.csv_ok;
+                self.note(Tone::Good, format!("Добавлено · {}", imported.file));
                 self.focus = Some("url");
             }
             Outcome::Video(VideoResult::Saved { path, message }) => {

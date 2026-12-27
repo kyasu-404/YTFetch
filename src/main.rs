@@ -163,7 +163,7 @@ fn run(options: Options) -> Result<()> {
             )
         };
         let library = audio::Library::new(directory.unwrap_or_else(root));
-        let (row, _, _) = library.add(
+        let imported = library.add(
             &mut rt,
             url,
             &title,
@@ -172,7 +172,7 @@ fn run(options: Options) -> Result<()> {
             snapshot.as_ref(),
             &task,
         )?;
-        println!("{}", row["file"].as_str().unwrap_or_default());
+        println!("{}", imported.file);
     }
     Ok(())
 }

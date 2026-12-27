@@ -31,7 +31,7 @@ fn preview_uses_existing_files_only_and_warns_on_second_collision() -> Result<()
         ]}),
     )?;
     let summary = lib.folder_summary();
-    assert_eq!(summary.count, 1);
+    assert!(!summary.stems.contains("folder"));
     assert_eq!(summary.by_vid["00000000000"], "Straße.opus");
     assert!(!summary.by_vid.contains_key("11111111111"));
     assert_eq!(
@@ -67,6 +67,8 @@ fn csv_has_bom_and_escapes_spreadsheet_formulas() -> Result<()> {
     let lib = library(dir.path());
     fs::create_dir_all(&lib.state)?;
     assert!(lib.save(&[json!({"file":"A.opus","title":" =CMD()","artist":"\t+1"})])?);
+    let doc: V = serde_json::from_slice(&fs::read(lib.state.join("manifest.json"))?)?;
+    assert!(doc.get("count").is_none());
     let csv = fs::read_to_string(lib.state.join("tracks.csv"))?;
     assert!(csv.starts_with("\u{feff}Файл;Название"));
     assert!(csv.contains("A.opus;' =CMD();'\t+1;"));
@@ -202,9 +204,14 @@ fn verified_opus_and_aac_preserve_custom_tags_and_block_duplicates() -> Result<(
             fixture,
         )
     };
-    let (first, count, ok) = import("00000000000", "Аудио", "Test")?;
-    assert_eq!(count, 1);
-    assert!(ok);
+    let imported = import("00000000000", "Аудио", "Test")?;
+    assert!(imported.csv_ok);
+    assert_eq!(imported.summary.by_vid["00000000000"], imported.file);
+    assert_eq!(
+        task.updates.lock().unwrap().status.as_deref(),
+        Some("Сохранение трека…")
+    );
+    let first = &lib.manifest()[0];
     assert_eq!(first["codec"], "opus");
     assert_eq!(first["file"], "Аудио.opus");
     assert_eq!(first["cover"], "320×180");
@@ -238,10 +245,12 @@ fn verified_opus_and_aac_preserve_custom_tags_and_block_duplicates() -> Result<(
             .to_string()
             .contains("Такая запись")
     );
-    let (other, count, ok) = import("aaaaaaaaaaa", "Аудио", "歌手")?;
-    assert!(ok);
-    assert_eq!(count, 2);
-    assert_eq!(other["file"], "Аудио [歌手].m4a");
+    let other = import("aaaaaaaaaaa", "Аудио", "歌手")?;
+    assert!(other.csv_ok);
+    assert_eq!(other.file, "Аудио [歌手].m4a");
+    let from_disk = lib.folder_summary();
+    assert_eq!(other.summary.by_vid, from_disk.by_vid);
+    assert_eq!(other.summary.stems, from_disk.stems);
     let tag = mp4ameta::Tag::read_from_path(lib.music.join("Аудио [歌手].m4a"))?;
     assert_eq!(tag.album(), Some("Запись"));
     assert_eq!(tag.track_number(), Some(2));

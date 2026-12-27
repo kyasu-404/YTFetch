@@ -186,8 +186,7 @@ impl App {
                 Some(Job::Setup) => ("Подготовка", Tone::Normal),
                 Some(Job::Restart) => ("Обновление…", Tone::Normal),
                 Some(Job::Preview) => ("Получаю сведения…", Tone::Normal),
-                Some(Job::Audio) => ("Загрузка…", Tone::Normal),
-                Some(Job::Video) => ("В работе", Tone::Normal),
+                Some(Job::Audio | Job::Video) => ("В работе", Tone::Normal),
                 None if self.runtime.is_some() => ("Готово", Tone::Good),
                 None => ("Нужна проверка", Tone::Warn),
             };
@@ -215,11 +214,14 @@ impl App {
         ui.horizontal(|ui| {
             ui.strong("Папка сохранения");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.weak(if self.settings.video() {
-                    video::format_video_count(self.videos.1)
-                } else {
-                    track_count(self.library.count)
-                });
+                if self.settings.video() {
+                    ui.weak(video::format_video_count(self.videos.1));
+                } else if self.csv_pending {
+                    ui.colored_label(
+                        color(ui, Tone::Warn),
+                        "Закройте tracks.csv для обновления таблицы.",
+                    );
+                }
             });
         });
         let path = self.folder().to_string_lossy().to_string();

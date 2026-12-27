@@ -44,7 +44,7 @@ fn download(
     mut transfer: impl FnMut(&[&str]) -> Result<()>,
 ) -> Result<Source> {
     task.check()?;
-    task.status("Проверяю доступные аудиопотоки…");
+    task.status("Выбор аудиопотока…");
     task.progress(12);
     let meta = match snapshot.filter(|s| s.fresh(vid)) {
         Some(s) => s.meta.clone(),
@@ -70,10 +70,7 @@ fn download(
         dir.to_string_lossy().replace('%', "%%")
     );
     let audio = dir.join(format!("source.{ext}"));
-    task.status(format!(
-        "Загружаю {} и обложку…",
-        format["acodec"].as_str().unwrap_or_default()
-    ));
+    task.status("Загрузка аудио и обложки…");
     task.progress(15);
     for attempt in 0..2 {
         task.check()?;
@@ -375,7 +372,7 @@ pub(super) fn prepare(
     task: &Task,
 ) -> Result<(PathBuf, V)> {
     task.check()?;
-    task.status("Сверяю аудиопоток и готовлю обложку…");
+    task.status("Проверка аудиопотока…");
     task.progress(74);
     let Source {
         meta,
@@ -409,10 +406,11 @@ pub(super) fn prepare(
         "Длительность не совпадает с роликом."
     );
     let tags = tags::make_tags(meta, track.title, track.artist, track.edits)?;
+    task.status("Подготовка обложки…");
     let (picture, size) = image(rt, cover, stage, task)?;
     let (w, h) = size;
     task.check()?;
-    task.status("Переношу звук без перекодирования, записываю теги…");
+    task.status("Упаковка аудио без перекодирования…");
     task.progress(80);
     let target = stage.join(if opus { "track.opus" } else { "track.m4a" });
     let stream_path = if opus {
@@ -438,6 +436,7 @@ pub(super) fn prepare(
         ],
         task,
     )?;
+    task.status("Запись тегов…");
     if opus {
         ogg::package(
             &stream_path,
@@ -452,7 +451,7 @@ pub(super) fn prepare(
         tag_m4a(&target, &tags, &picture)?;
     }
     task.check()?;
-    task.status("Проверяю звук, метаданные и встроенную обложку…");
+    task.status("Проверка готового трека…");
     task.progress(88);
     let out = info(rt, &target, task)?;
     let stream = audio_stream(&out)?;
@@ -528,13 +527,18 @@ mod tests {
         let snapshot = Snapshot::new(metadata());
         let dir = cache.join("abcdefghijk/251_4");
         let mut writes = 0;
+        let task = Task::default();
         let source = download(
             "abcdefghijk",
             &cache,
             Some(&snapshot),
-            &Task::default(),
+            &task,
             || anyhow::bail!("unexpected metadata refresh"),
             |args| {
+                assert_eq!(
+                    task.updates.lock().unwrap().status.as_deref(),
+                    Some("Загрузка аудио и обложки…")
+                );
                 let template = args.last().unwrap();
                 assert!(template.contains("100%% music"));
                 writes += 1;

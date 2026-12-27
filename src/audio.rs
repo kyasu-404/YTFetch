@@ -26,7 +26,13 @@ use unicode_casefold::UnicodeCaseFold;
 pub struct Summary {
     pub stems: HashSet<String>,
     pub by_vid: HashMap<String, String>,
-    pub count: usize,
+}
+
+#[derive(Debug)]
+pub struct Imported {
+    pub file: String,
+    pub summary: Summary,
+    pub csv_ok: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -50,7 +56,6 @@ struct Source {
 }
 
 type View = HashMap<String, [u64; 2]>;
-type Imported = (V, usize, bool);
 
 fn folded(value: &str) -> String {
     value.case_fold().collect()
@@ -179,7 +184,6 @@ impl Library {
         };
         let mut summary = Summary {
             stems: files.iter().map(|name| stem(name)).collect(),
-            count: files.len(),
             ..Summary::default()
         };
         for row in self.manifest() {
@@ -195,7 +199,7 @@ impl Library {
     fn save(&self, rows: &[V]) -> Result<bool> {
         write_json(
             &self.state.join("manifest.json"),
-            &json!({"library":self.music,"count":rows.len(),"items":rows}),
+            &json!({"library":self.music,"items":rows}),
         )?;
         let mut temp = tempfile::NamedTempFile::new_in(&self.state)?;
         temp.write_all(b"\xef\xbb\xbf")?;
@@ -260,7 +264,7 @@ impl Library {
     fn index(&self, rt: &Runtime, task: &Task) -> Result<(Vec<V>, View)> {
         task.check()?;
         fs::create_dir_all(&self.state)?;
-        task.status("Сверяю файлы в выбранной папке…");
+        task.status("Проверка дубликатов…");
         let view = self.snapshot()?;
         let old = self.manifest();
         let mut by_name = HashMap::new();
@@ -382,11 +386,18 @@ impl Library {
         let _lock = media::lock(&self.state)?;
         let (mut rows, view) = self.index(rt, task)?;
         task.progress(10);
-        let occupied = view.keys().map(|name| stem(name)).collect();
+        let mut summary = Summary {
+            stems: view.keys().map(|name| stem(name)).collect(),
+            ..Summary::default()
+        };
         let title_key = folded(&title);
         let artist_key = folded(&artist);
         for row in &rows {
             let file = text(&row["file"]);
+            let id = text(&row["youtube_id"]);
+            if !id.is_empty() {
+                summary.by_vid.insert(id.into(), file.into());
+            }
             ensure!(
                 row["youtube_id"] != vid,
                 "Этот ролик уже есть в библиотеке — {file}"
@@ -397,9 +408,9 @@ impl Library {
                 "Уже есть {file}. Для другой версии уточните название."
             );
         }
-        let name = choose_name(&title, &artist, &occupied)?;
+        let name = choose_name(&title, &artist, &summary.stems)?;
         ensure!(
-            !occupied.contains(&folded(&name)),
+            !summary.stems.contains(&folded(&name)),
             "Такое имя файла уже занято. Уточните название версии."
         );
         let cache = self.state.join("cache");
@@ -418,6 +429,7 @@ impl Library {
         };
         let (tmp, mut row) = pipeline::prepare(rt, &source, &track, stage.path(), task)?;
         task.check()?;
+        task.status("Проверка совпадений по звуку…");
         for item in &rows {
             ensure!(
                 item["pcm_sha256"] != row["pcm_sha256"],
@@ -436,8 +448,9 @@ impl Library {
             self.snapshot()? == view && !end.exists(),
             "Содержимое папки изменилось. Повторите добавление."
         );
+        task.status("Сохранение трека…");
         task.progress(95);
-        row["file"] = file.into();
+        row["file"] = json!(file);
         row["stamp"] = json!(stamp(&tmp)?);
         write_json(&stage.path().join("verified.json"), &row)?;
         let checksum = text(&row["sha256"]).to_owned();
@@ -449,7 +462,7 @@ impl Library {
             "Контрольная сумма после переноса изменилась."
         );
         row["stamp"] = json!(stamp(&end)?);
-        rows.push(row.clone());
+        rows.push(row);
         let csv_ok = match self.save(&rows) {
             Ok(ok) => ok,
             Err(error) => {
@@ -477,10 +490,16 @@ impl Library {
                     }
                 }
                 let _ = fs::remove_dir(folder);
-                let _ = fs::remove_dir(cache.join(vid));
+                let _ = fs::remove_dir(cache.join(&vid));
             }
         }
         task.progress(100);
-        Ok((row, rows.len(), csv_ok))
+        summary.stems.insert(stem(&file));
+        summary.by_vid.insert(vid, file.clone());
+        Ok(Imported {
+            file,
+            summary,
+            csv_ok,
+        })
     }
 }
