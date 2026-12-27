@@ -423,6 +423,7 @@ impl App {
             let (q, f) = (q.to_owned(), f.to_owned());
             let vid = form.vid.clone();
             let snap = form.snapshot.clone();
+            self.note(Tone::Normal, "Подготовка загрузки…");
             self.start(Job::Video, move |task| {
                 video::download_video(&mut rt, &vid, &plan, &folder, snap.as_ref(), (&q, &f), task)
                     .map(Outcome::Video)

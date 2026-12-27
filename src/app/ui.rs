@@ -187,7 +187,7 @@ impl App {
                 Some(Job::Restart) => ("Обновление…", Tone::Normal),
                 Some(Job::Preview) => ("Получаю сведения…", Tone::Normal),
                 Some(Job::Audio) => ("Загрузка…", Tone::Normal),
-                Some(Job::Video) => ("Загрузка видео…", Tone::Normal),
+                Some(Job::Video) => ("В работе", Tone::Normal),
                 None if self.runtime.is_some() => ("Готово", Tone::Good),
                 None => ("Нужна проверка", Tone::Warn),
             };

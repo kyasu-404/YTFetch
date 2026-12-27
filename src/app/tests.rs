@@ -211,15 +211,27 @@ fn committed_video_is_reported_even_if_cancel_arrives_after_rename() {
         job: Job::Video,
         result,
     });
+    for stage in [
+        "Загрузка видео…",
+        "Загрузка звука…",
+        "Объединение видео и звука…",
+    ] {
+        task.status(stage);
+        app.poll(&ctx);
+        assert_eq!(app.message, stage);
+        assert!(app.tone == Tone::Normal);
+    }
     let path = PathBuf::from("Готово.mp4");
+    let saved = "Сохранено · Готово.mp4  (MP4 · 1920 × 1080)";
     tx.send(Ok(Outcome::Video(VideoResult::Saved {
         path: path.clone(),
-        message: "Готово".into(),
+        message: saved.into(),
     })))
     .unwrap();
     task.cancel();
     app.poll(&ctx);
     assert_eq!(app.saved[1], Some(path));
+    assert_eq!(app.message, saved);
     assert!(app.tone == Tone::Good);
 }
 

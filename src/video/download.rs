@@ -50,38 +50,6 @@ pub fn download_video(
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Stage {
-    Video,
-    Audio,
-    Merge,
-    Done,
-}
-
-impl Stage {
-    fn line(self, separate: bool) -> String {
-        let mut parts = Vec::new();
-        for (stage, label) in [
-            (Self::Video, "Загрузка видео"),
-            (Self::Audio, "Загрузка звука"),
-            (Self::Merge, "Объединение"),
-            (Self::Done, "Готово"),
-        ] {
-            if stage == Self::Audio && !separate {
-                continue;
-            }
-            parts.push(if stage < self {
-                format!("✓ {label}")
-            } else if stage == self && self != Self::Done {
-                format!("● {label}")
-            } else {
-                label.into()
-            });
-        }
-        parts.join(" → ")
-    }
-}
-
 struct Job<'a> {
     rt: &'a Runtime,
     task: &'a Task,
@@ -165,32 +133,38 @@ impl Job<'_> {
         let candidate = &self.plan.candidate;
         let separate = candidate.audio_format_id.is_some();
         let task = self.task;
-        let stream = |id: &str, subdir: &str, stage: Stage, range: (u8, u8)| -> Result<PathBuf> {
+        let stream = |id: &str, subdir: &str, stage: &str, range: (u8, u8)| -> Result<PathBuf> {
             task.check()?;
-            task.status(stage.line(separate));
+            task.status(stage);
             task.progress(range.0);
             download_stream(&work.join(subdir), id, range, task, &fetch)
         };
         let video = stream(
             &candidate.video_format_id,
             "v",
-            Stage::Video,
+            "Загрузка видео…",
             (2, if separate { 63 } else { 83 }),
         )?;
         let audio = candidate
             .audio_format_id
             .as_deref()
-            .map(|id| stream(id, "a", Stage::Audio, (65, 20)))
+            .map(|id| stream(id, "a", "Загрузка звука…", (65, 20)))
             .transpose()?;
-        task.status(Stage::Merge.line(separate));
+        task.status(if separate {
+            "Объединение видео и звука…"
+        } else {
+            "Упаковка видео…"
+        });
         task.progress(85);
         let staged = work.join(format!("output.{}", candidate.container));
         mux(self.rt, &video, audio.as_deref(), &staged, candidate, task)?;
+        task.status("Проверка видео…");
         task.progress(92);
         let probe = media::info(self.rt, &staged, task)?;
         verify(&probe, candidate, meta["duration"].as_f64())?;
         let size = staged.metadata()?.len();
         let checksum = media::digest(&staged, task)?;
+        task.status("Сохранение файла…");
         task.progress(95);
         let lock_dir = self
             .data
@@ -208,13 +182,11 @@ impl Job<'_> {
         let path = self.target.join(&file);
         media::publish(&staged, &path, &checksum, ".video-", task)?;
         // A successful rename commits the job, even if cancellation arrives now.
-        let line = Stage::Done.line(separate);
-        task.status(&line);
         task.progress(100);
         let details = candidate.summary(Some(size));
         Ok(VideoResult::Saved {
             path,
-            message: format!("{line}\nСохранено · {file}  ({details})"),
+            message: format!("Сохранено · {file}  ({details})"),
         })
     }
 }
@@ -573,6 +545,10 @@ mod tests {
                 || Ok(meta.clone()),
                 |args, pct| {
                     assert_eq!(pct, (2, 83));
+                    assert_eq!(
+                        task.updates.lock().unwrap().status.as_deref(),
+                        Some("Загрузка видео…")
+                    );
                     fs::copy(&source, output_path(args, "mp4"))?;
                     Ok(())
                 },
@@ -581,7 +557,8 @@ mod tests {
                 panic!("expected saved file")
             };
             assert_eq!(path, dir.path().join(format!("{codec}.mp4")));
-            assert!(!message.contains("Загрузка звука"));
+            assert!(message.starts_with(&format!("Сохранено · {codec}.mp4 ")));
+            assert_eq!(message.lines().count(), 1);
             assert_eq!(message.contains("Без звука"), codec == "none");
             let probe = media::info(&rt, &path, &task)?;
             assert_eq!(probe["streams"].as_array().unwrap().len(), expected_tracks);
@@ -661,12 +638,13 @@ mod tests {
                 || panic!("unexpected refresh"),
                 |args, pct| {
                     let id = args[args.iter().position(|&s| s == "-f").unwrap() + 1];
-                    let source = match (id, pct) {
-                        ("299", (2, 63)) => &v,
-                        ("140", (65, 20)) => &a,
-                        ("251", (65, 20)) => &o,
+                    let (source, status) = match (id, pct) {
+                        ("299", (2, 63)) => (&v, "Загрузка видео…"),
+                        ("140", (65, 20)) => (&a, "Загрузка звука…"),
+                        ("251", (65, 20)) => (&o, "Загрузка звука…"),
                         _ => panic!("unexpected stream or stage"),
                     };
+                    assert_eq!(task.updates.lock().unwrap().status.as_deref(), Some(status));
                     assert!(args.iter().any(|arg| arg.contains("100%%")));
                     fs::copy(
                         source,
@@ -679,7 +657,9 @@ mod tests {
                 panic!("expected saved file")
             };
             assert_eq!(path, root.join(expected));
-            assert!(message.contains("✓ Загрузка звука"));
+            assert!(message.starts_with(&format!("Сохранено · {expected} ")));
+            assert_eq!(message.lines().count(), 1);
+            assert!(!message.contains('→'));
             assert_eq!(packets(&path, "0:v:0")?, packets(&v, "0:v:0")?);
             assert_eq!(packets(&path, "0:a:0")?, packets(audio, "0:a:0")?);
             assert!(!data.join("cache/video").join(VID).exists());
