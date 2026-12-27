@@ -11,14 +11,15 @@ pub(super) fn color(ui: &Ui, tone: Tone) -> Color {
     let dark = ui.visuals().dark_mode;
     match tone {
         Tone::Error => rgb(if dark { 0xff99a4 } else { 0xb92638 }),
-        Tone::Warn => rgb(if dark { 0xffcf74 } else { 0x925000 }),
-        Tone::Good => rgb(if dark { 0x70deba } else { 0x08745c }),
+        Tone::Warn => rgb(if dark { 0xfce100 } else { 0x925000 }),
+        Tone::Good => rgb(if dark { 0x6ccb5f } else { 0x08745c }),
+        Tone::Normal if dark => ui.visuals().weak_text_color(),
         Tone::Normal => ui.visuals().text_color(),
     }
 }
 pub(super) fn accent(ui: &Ui) -> Color {
     rgb(if ui.visuals().dark_mode {
-        0x64ceff
+        0x4cc2ff
     } else {
         0x005fb8
     })
@@ -32,9 +33,9 @@ pub(super) fn style(ctx: &Context, dark: bool) {
     };
     ctx.set_theme(theme);
     ctx.style_mut_of(theme, |s| {
-        s.spacing.item_spacing = egui::vec2(8., 7.);
+        s.spacing.item_spacing = egui::vec2(8., 6.);
         s.spacing.button_padding = egui::vec2(12., 6.);
-        s.spacing.interact_size.y = 30.;
+        s.spacing.interact_size.y = 26.;
         s.spacing.combo_width = 100.;
         for (text, size) in [
             (egui::TextStyle::Small, 12.),
@@ -46,24 +47,30 @@ pub(super) fn style(ctx: &Context, dark: bool) {
         }
         let v = &mut s.visuals;
         let c = |light, d| rgb(if dark { d } else { light });
-        let edge = Stroke::new(1_f32, c(0xd6dce2, 0x44484e));
-        v.panel_fill = c(0xf3f5f7, 0x1b1d21);
-        v.window_fill = c(0xffffff, 0x25282d);
-        v.extreme_bg_color = c(0xffffff, 0x1e2025);
-        v.faint_bg_color = c(0xeff3f7, 0x30353b);
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, c(0xdfe4ea, 0x393d43));
-        v.widgets.noninteractive.fg_stroke.color = c(0x192331, 0xf2f5f8);
-        v.widgets.inactive.fg_stroke.color = c(0x202c3b, 0xf0f3f6);
-        v.widgets.inactive.weak_bg_fill = c(0xfafbfc, 0x31343a);
-        v.widgets.inactive.bg_fill = c(0xf5f7fa, 0x31343a);
+        let edge = Stroke::new(1_f32, c(0xd6dce2, 0x444444));
+        v.panel_fill = c(0xf3f5f7, 0x1c1c1c);
+        v.window_fill = c(0xffffff, 0x242424);
+        v.extreme_bg_color = c(0xffffff, 0x333333);
+        v.faint_bg_color = c(0xeff3f7, 0x2c2c2c);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, c(0xdfe4ea, 0x343434));
+        v.widgets.noninteractive.fg_stroke.color = c(0x192331, 0xfafafa);
+        v.widgets.inactive.fg_stroke.color = c(0x202c3b, 0xfafafa);
+        v.widgets.inactive.weak_bg_fill = c(0xfafbfc, 0x303030);
+        v.widgets.inactive.bg_fill = c(0xf5f7fa, 0x303030);
         v.widgets.inactive.bg_stroke = edge;
-        v.widgets.hovered.weak_bg_fill = c(0xeaf2fb, 0x3c4652);
-        v.widgets.hovered.bg_stroke = Stroke::new(1_f32, c(0x88afda, 0x7197bb));
-        v.widgets.active.bg_stroke = Stroke::new(1_f32, c(0x005fb8, 0x64ceff));
+        v.widgets.hovered.weak_bg_fill = c(0xeaf2fb, 0x3a3a3a);
+        v.widgets.hovered.bg_stroke = Stroke::new(1_f32, c(0x88afda, 0x5a5a5a));
+        v.widgets.active.bg_stroke = Stroke::new(1_f32, c(0x005fb8, 0x4cc2ff));
         v.selection.bg_fill = c(0xc5e4ff, 0x224f70);
         v.selection.stroke = Stroke::new(1_f32, c(0x004b95, 0xb7e5ff));
         v.window_stroke = edge;
-        v.weak_text_color = Some(c(0x596777, 0xb1bdc9));
+        if dark {
+            v.widgets.active.weak_bg_fill = rgb(0x282828);
+            v.widgets.active.bg_fill = rgb(0x282828);
+            v.widgets.hovered.bg_fill = rgb(0x3a3a3a);
+            v.text_edit_bg_color = Some(rgb(0x2b2b2b));
+        }
+        v.weak_text_color = Some(c(0x596777, 0xa8b3bd));
     });
 }
 pub(super) fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
@@ -71,7 +78,7 @@ pub(super) fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
         .fill(ui.visuals().window_fill)
         .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
         .corner_radius(10)
-        .inner_margin(egui::Margin::symmetric(14, 12))
+        .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             body(ui);
@@ -79,7 +86,7 @@ pub(super) fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
 }
 pub(super) fn primary(ui: &Ui, text: &str) -> Button<'static> {
     let ink = if ui.visuals().dark_mode {
-        rgb(0x071c2b)
+        Color::BLACK
     } else {
         Color::WHITE
     };
@@ -185,10 +192,18 @@ pub(super) fn segmented(ui: &mut Ui, labels: [&str; 2], current: usize) -> Optio
     ui.columns(2, |cols| {
         for (i, col) in cols.iter_mut().enumerate() {
             let active = i == current;
-            let button = if active {
+            let button = if active && col.visuals().dark_mode {
+                Button::new(RichText::new(labels[i]).strong().color(Color::BLACK))
+                    .fill(accent(col))
+                    .stroke(Stroke::NONE)
+            } else if active {
                 Button::new(RichText::new(labels[i]).strong().color(accent(col)))
                     .fill(col.visuals().window_fill)
                     .stroke(Stroke::new(1.3_f32, accent(col)))
+            } else if col.visuals().dark_mode {
+                Button::new(labels[i])
+                    .fill(col.visuals().window_fill)
+                    .stroke(Stroke::NONE)
             } else {
                 Button::new(labels[i])
             };
@@ -203,19 +218,37 @@ pub(super) fn segmented(ui: &mut Ui, labels: [&str; 2], current: usize) -> Optio
     clicked
 }
 
-/// Prefer the Windows UI font for Russian text. Keep the bundled fallbacks
-/// for symbols and for machines with a reduced set of system fonts.
+/// egui does not use Windows font linking. Prefer a Japanese face for the
+/// shared Han characters and full-width punctuation in titles.
 pub(super) fn fonts(ctx: &Context) {
     let Some(windows) = std::env::var_os("WINDIR") else {
         return;
     };
     let mut fonts = egui::FontDefinitions::default();
     let dir = PathBuf::from(windows).join("Fonts");
-    for name in ["seguisym.ttf", "segoeui.ttf"] {
+    let cjk = [
+        "YuGothM.ttc",
+        "YuGothR.ttc",
+        "meiryo.ttc",
+        "msgothic.ttc",
+        "msyh.ttc",
+        "msjh.ttc",
+        "simsun.ttc",
+        "malgun.ttf",
+    ]
+    .into_iter()
+    .find(|name| dir.join(name).is_file());
+    for name in [Some("seguisym.ttf"), cjk, Some("segoeui.ttf")]
+        .into_iter()
+        .flatten()
+    {
         if let Ok(bytes) = std::fs::read(dir.join(name)) {
-            fonts
-                .font_data
-                .insert(name.into(), egui::FontData::from_owned(bytes).into());
+            let mut font = egui::FontData::from_owned(bytes);
+            if name.starts_with("YuGoth") {
+                // Align Yu Gothic's punctuation and ideographs with Segoe UI.
+                font.tweak.y_offset_factor = 0.29;
+            }
+            fonts.font_data.insert(name.into(), font.into());
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)

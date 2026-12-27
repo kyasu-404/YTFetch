@@ -32,22 +32,31 @@ fn work_area(center: egui::Pos2, scale: f32) -> Option<egui::Rect> {
     ))
 }
 
-fn fit_window(ctx: &Context, requested: egui::Vec2) {
+fn fit_window(ctx: &Context, requested: Option<egui::Vec2>, previous_min: &mut Option<egui::Vec2>) {
     let (outer, inner, maximized) = ctx.input(|i| {
         let v = i.viewport();
         (v.outer_rect, v.inner_rect, v.maximized.unwrap_or(false))
     });
-    if maximized {
-        return;
-    }
     if let (Some(old), Some(client)) = (outer, inner)
         && let Some(work) = work_area(old.center(), ctx.pixels_per_point())
     {
         let borders = (old.size() - client.size()).max(egui::Vec2::ZERO);
-        let rect = fit_rect(old, work, requested + borders);
+        let minimum = MIN_SIZE.min(work.size() - borders).floor();
+        let changed = *previous_min != Some(minimum);
+        if changed {
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(minimum));
+            *previous_min = Some(minimum);
+        }
+        if maximized || (!changed && requested.is_none()) {
+            return;
+        }
+        let size = requested.unwrap_or(client.size()).max(minimum);
+        let rect = fit_rect(old, work, size + borders);
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(rect.min));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(rect.size() - borders));
-    } else {
+    } else if let Some(requested) = requested
+        && !maximized
+    {
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(requested));
     }
 }
@@ -96,19 +105,43 @@ impl App {
                 self.submit();
             }
         }
-        if self.fit {
-            if !self.smoke {
-                fit_window(ctx, window_size(self.settings.video(), self.form.advanced));
-            }
+        if !self.smoke {
+            let size = self
+                .fit
+                .then(|| window_size(self.settings.video(), self.form.advanced));
+            fit_window(ctx, size, &mut self.min_size);
             self.fit = false;
         }
+        const CONTENT_WIDTH: f32 = 564.;
+        let narrow = ctx.content_rect().width() < CONTENT_WIDTH + 32.;
+        if !narrow {
+            egui::TopBottomPanel::bottom("actions")
+                .frame(
+                    Frame::new()
+                        .fill(ctx.style().visuals.panel_fill)
+                        .inner_margin(egui::Margin {
+                            left: 16,
+                            right: 16,
+                            top: 6,
+                            bottom: 12,
+                        }),
+                )
+                .show(ctx, |ui| self.footer(ui));
+        }
         egui::CentralPanel::default()
-            .frame(Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(16, 12)))
+            .frame(
+                Frame::central_panel(&ctx.style()).inner_margin(egui::Margin {
+                    left: 16,
+                    right: 16,
+                    top: 12,
+                    bottom: 6,
+                }),
+            )
             .show(ctx, |ui| {
-                egui::ScrollArea::both()
+                egui::ScrollArea::new([narrow, true])
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_min_width(564.);
+                        ui.set_min_width(CONTENT_WIDTH);
                         self.header(ui);
                         ui.add_space(2.);
                         ui.add_enabled_ui(!self.locked(), |ui| {
@@ -135,7 +168,9 @@ impl App {
                                 }
                             }
                         });
-                        self.footer(ui);
+                        if narrow {
+                            self.footer(ui);
+                        }
                     });
             });
         if self.dialog.is_some() {
@@ -192,31 +227,34 @@ impl App {
         ui.add_enabled_ui(!self.busy(), |ui| {
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - 202.).max(200.);
-                ComboBox::from_id_salt("folder")
-                    .width(width)
-                    .truncate()
-                    .selected_text(&path)
-                    .show_ui(ui, |ui| {
-                        ui.set_max_width(width);
-                        ui.selectable_label(true, &path).on_hover_text(&path);
-                        for name in self
-                            .settings
-                            .recent_dirs()
-                            .iter()
-                            .filter(|n| n.as_str() != path && Path::new(n).is_dir())
-                            .take(4)
-                        {
-                            if ui
-                                .selectable_label(false, name)
-                                .on_hover_text(name)
-                                .clicked()
+                // ComboBox::width is a minimum. Bound the text before laying out the buttons.
+                ui.allocate_ui(vec2(width, 31.), |ui| {
+                    ComboBox::from_id_salt("folder")
+                        .width(width)
+                        .truncate()
+                        .selected_text(&path)
+                        .show_ui(ui, |ui| {
+                            ui.set_max_width(width);
+                            ui.selectable_label(true, &path).on_hover_text(&path);
+                            for name in self
+                                .settings
+                                .recent_dirs()
+                                .iter()
+                                .filter(|n| n.as_str() != path && Path::new(n).is_dir())
+                                .take(4)
                             {
-                                selected = Some(PathBuf::from(name));
+                                if ui
+                                    .selectable_label(false, name)
+                                    .on_hover_text(name)
+                                    .clicked()
+                                {
+                                    selected = Some(PathBuf::from(name));
+                                }
                             }
-                        }
-                    })
-                    .response
-                    .on_hover_text(&path);
+                        })
+                        .response
+                        .on_hover_text(&path);
+                });
                 if ui.button("Выбрать…").clicked() {
                     selected = rfd::FileDialog::new()
                         .set_title("Папка сохранения")
@@ -354,16 +392,20 @@ impl App {
         };
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(72., 72.), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(rect, 7, ui.visuals().faint_bg_color);
             if let Some(cover) = &self.cover {
                 let size = cover.size_vec2();
-                let scale = 72. / size.max_elem();
-                egui::Image::new(cover).corner_radius(6).paint_at(
-                    ui,
-                    egui::Rect::from_center_size(rect.center(), size * scale),
+                // Match ImageOps.fit in 1.x. Only crop the displayed thumbnail.
+                let uv = egui::Rect::from_center_size(
+                    egui::pos2(0.5, 0.5),
+                    egui::Vec2::splat(size.min_elem()) / size,
                 );
+                egui::Image::new(cover)
+                    .uv(uv)
+                    .corner_radius(10)
+                    .paint_at(ui, rect);
             } else {
+                ui.painter()
+                    .rect_filled(rect, 10, ui.visuals().faint_bg_color);
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -635,7 +677,6 @@ impl App {
         }
     }
     fn footer(&mut self, ui: &mut Ui) {
-        ui.add_space(3.);
         let determinate = matches!(self.job(), Some(Job::Audio | Job::Video));
         let progress = if determinate {
             self.percent as f32 / 100.
@@ -651,13 +692,25 @@ impl App {
                     .animate(self.busy() && !determinate)
                     .desired_width(width)
                     .desired_height(5.)
-                    .fill(accent(ui)),
+                    .fill(if progress > 0. {
+                        accent(ui)
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    }),
             );
             if determinate {
                 ui.label(format!("{}%", self.percent));
             }
         });
-        ui.add(egui::Label::new(RichText::new(&self.message).color(color(ui, self.tone))).wrap());
+        egui::ScrollArea::vertical()
+            .id_salt("message")
+            .max_height(52.)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(&self.message).color(color(ui, self.tone)))
+                        .wrap(),
+                );
+            });
         ui.add_space(3.);
         ui.horizontal(|ui| {
             if ui.button("Открыть папку").clicked() {

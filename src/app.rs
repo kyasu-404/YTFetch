@@ -190,6 +190,7 @@ struct App {
     smoke: bool,
     applied_theme: Option<(bool, bool)>,
     fit: bool,
+    min_size: Option<egui::Vec2>,
 }
 
 fn texture(ctx: &Context, name: &str, img: image::RgbaImage) -> TextureHandle {
@@ -234,6 +235,7 @@ impl App {
             smoke,
             applied_theme: None,
             fit: true,
+            min_size: None,
         };
         if !smoke {
             app.scan();
@@ -621,15 +623,14 @@ impl App {
     }
 }
 
+const MIN_SIZE: egui::Vec2 = egui::vec2(628., 650.);
+
 fn window_size(video: bool, advanced: bool) -> egui::Vec2 {
-    let (width, height) = if video {
-        (680., 694.)
-    } else if advanced {
-        (1110., 708.)
+    if !video && advanced {
+        egui::vec2(1110., 708.)
     } else {
-        (680., 708.)
-    };
-    egui::vec2(width, height)
+        MIN_SIZE
+    }
 }
 
 pub fn launch(settings: Settings, dir: Option<PathBuf>) -> Result<()> {
@@ -639,7 +640,7 @@ pub fn launch(settings: Settings, dir: Option<PathBuf>) -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon)
             .with_inner_size(size)
-            .with_min_inner_size([340., 280.])
+            .with_min_inner_size(MIN_SIZE)
             .with_clamp_size_to_monitor_size(true),
         centered: true,
         ..Default::default()
