@@ -27,3 +27,4 @@ tracks.csv
 *.ogg
 *.wav
 *.aac
+/target/
