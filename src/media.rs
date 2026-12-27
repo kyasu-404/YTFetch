@@ -147,7 +147,7 @@ fn num(v: &V) -> f64 {
     v.as_f64().unwrap_or_default()
 }
 
-fn rate(f: &V) -> f64 {
+pub(crate) fn rate(f: &V) -> f64 {
     if num(&f["abr"]) > 0.0 {
         num(&f["abr"])
     } else {

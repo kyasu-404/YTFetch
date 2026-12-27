@@ -437,8 +437,8 @@ pub(super) fn prepare(
         task,
     )?;
     task.status("Запись тегов…");
-    if opus {
-        ogg::package(
+    let audio_bps = if opus {
+        let bytes = ogg::package(
             &stream_path,
             &target,
             &tags,
@@ -447,9 +447,17 @@ pub(super) fn prepare(
             decoded.0,
             task,
         )?;
+        (bytes as f64 * 8.0 / duration).round() as u64
     } else {
         tag_m4a(&target, &tags, &picture)?;
-    }
+        // Use the AAC stream rate, never the size of the tagged container.
+        let bps = num(&stream["bit_rate"]);
+        if bps > 0 {
+            bps
+        } else {
+            (crate::media::rate(format) * 1000.).round() as u64
+        }
+    };
     task.check()?;
     task.status("Проверка готового трека…");
     task.progress(88);
@@ -503,7 +511,7 @@ pub(super) fn prepare(
         "title":track.title, "artist":track.artist, "youtube_id":meta["id"], "url":tags["PURL"],
         "tags":tags, "format_id":format["format_id"], "codec":codec,
         "duration":(duration*1e6).round_ties_even()/1e6, "sample_rate":rate, "channels":channels,
-        "bitrate":bitrate(&out,stream), "cover":format!("{w}×{h}"),
+        "bitrate":audio_bps, "cover":format!("{w}×{h}"),
         "cover_sha256":format!("{:x}",Sha256::digest(picture)), "audio_packets_sha256":hash,
         "pcm_sha256":decoded.1, "sha256":digest(&target,task)?, "verified":true
     });

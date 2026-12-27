@@ -67,9 +67,15 @@ fn temporary_choice_never_replaces_preferences() {
 }
 
 #[test]
-fn audio_shows_one_stage_and_finishes_with_only_the_filename() {
+fn audio_shows_quality_and_keeps_link_and_preview_after_success() {
     let ctx = Context::default();
     let mut app = App::new(&ctx, Settings::from_json(Value::Null), None, true);
+    let url = "https://youtu.be/0123456789a?si=example";
+    app.form.url = url.into();
+    app.form.link_changed();
+    app.form.fill(sample());
+    app.form.edit("TITLE", "Тест");
+    app.cover = Some(app.logo.clone());
     let task = Task::default();
     let (tx, result) = mpsc::channel();
     app.worker = Some(Worker {
@@ -89,20 +95,46 @@ fn audio_shows_one_stage_and_finishes_with_only_the_filename() {
     }
     tx.send(Ok(Outcome::Added(audio::Imported {
         file: "Тест.opus".into(),
-        summary: audio::Summary::default(),
+        codec: "OPUS".into(),
+        bitrate: 128_740,
+        summary: audio::Summary {
+            stems: ["тест".into()].into(),
+            by_vid: [("0123456789a".into(), "Тест.opus".into())].into(),
+        },
         csv_ok: true,
     })))
     .unwrap();
     app.poll(&ctx);
-    assert_eq!(app.message, "Добавлено · Тест.opus");
+    assert_eq!(app.form.url, url);
+    assert_eq!(app.form.value("TITLE"), "Тест");
+    assert!(app.form.snapshot.is_some() && app.cover.is_some());
+    assert!(app.pending.is_none());
+    assert_eq!(app.message, "Добавлено · Тест.opus  (OPUS · 129 kbps)");
     assert!(app.tone == Tone::Good);
     assert_eq!(app.saved[0], Some(app.folder().join("Тест.opus")));
     let out = ctx.run(Default::default(), |ctx| app.draw(ctx));
+    let labels: Vec<_> = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect();
+    assert!(labels.contains(&"Файл: Тест.opus"));
     assert!(
-        !out.shapes.iter().any(
-            |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().ends_with(" треков"))
-        )
+        !labels
+            .iter()
+            .any(|s| s.ends_with(" треков") || s.starts_with("Уже есть"))
     );
+    app.switch(true);
+    assert_eq!(app.form.url, url);
+    assert!(app.form.catalog.is_some());
+    app.switch(false);
+    assert_eq!(app.form.added_file.as_deref(), Some("Тест.opus"));
+    app.form.url.clear();
+    app.link_changed();
+    assert!(app.form.added_file.is_none() && app.cover.is_none());
 }
 
 #[test]

@@ -31,6 +31,8 @@ pub struct Summary {
 #[derive(Debug)]
 pub struct Imported {
     pub file: String,
+    pub codec: String,
+    pub bitrate: u64,
     pub summary: Summary,
     pub csv_ok: bool,
 }
@@ -462,6 +464,8 @@ impl Library {
             "Контрольная сумма после переноса изменилась."
         );
         row["stamp"] = json!(stamp(&end)?);
+        let codec = text(&row["codec"]).to_ascii_uppercase();
+        let bitrate = row["bitrate"].as_u64().unwrap_or_default();
         rows.push(row);
         let csv_ok = match self.save(&rows) {
             Ok(ok) => ok,
@@ -498,6 +502,8 @@ impl Library {
         summary.by_vid.insert(vid, file.clone());
         Ok(Imported {
             file,
+            codec,
+            bitrate,
             summary,
             csv_ok,
         })

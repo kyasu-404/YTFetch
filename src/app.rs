@@ -20,6 +20,7 @@ struct Form {
     tags: Tags,
     dirty: HashSet<String>,
     advanced: bool,
+    added_file: Option<String>,
     quality: Option<String>,
     format: Option<String>,
     failed: bool,
@@ -39,6 +40,7 @@ impl Form {
         true
     }
     fn clear_metadata(&mut self) {
+        self.added_file = None;
         self.snapshot = None;
         self.summary = Default::default();
         self.catalog = None;
@@ -69,10 +71,14 @@ impl Form {
         self.tags.get(k).map(String::as_str).unwrap_or_default()
     }
     fn edit(&mut self, k: &str, value: &str) {
+        if matches!(k, "TITLE" | "ARTIST") {
+            self.added_file = None;
+        }
         self.tags.insert(k.into(), value.into());
         self.dirty.insert(k.into());
     }
     fn reset_edits(&mut self) {
+        self.added_file = None;
         self.dirty.clear();
         self.update_tags();
     }
@@ -274,6 +280,7 @@ impl App {
         let idx = self.index();
         if !self.settings.video() && self.folders[idx] != path {
             self.csv_pending = false;
+            self.form.added_file = None;
         }
         self.folders[idx] = path;
         self.save();
@@ -439,6 +446,7 @@ impl App {
                 }
             };
             let snap = form.snapshot.clone();
+            self.pending = None;
             self.note(Tone::Normal, "Подготовка загрузки…");
             self.start(Job::Audio, move |task| {
                 audio::Library::new(&folder)
@@ -583,12 +591,18 @@ impl App {
             }
             Outcome::Added(imported) => {
                 self.saved[0] = Some(self.folders[0].join(&imported.file));
-                self.form.url.clear();
-                self.link_changed();
                 self.library = imported.summary;
                 self.csv_pending = !imported.csv_ok;
-                self.note(Tone::Good, format!("Добавлено · {}", imported.file));
-                self.focus = Some("url");
+                let mut quality = imported.codec;
+                let kbps = (imported.bitrate as f64 / 1000.).round() as u64;
+                if kbps > 0 {
+                    quality.push_str(&format!(" · {kbps} kbps"));
+                }
+                self.note(
+                    Tone::Good,
+                    format!("Добавлено · {}  ({quality})", imported.file),
+                );
+                self.form.added_file = Some(imported.file);
             }
             Outcome::Video(VideoResult::Saved { path, message }) => {
                 self.saved[1] = Some(path);

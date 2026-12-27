@@ -373,6 +373,9 @@ impl App {
             } else {
                 (String::new(), None)
             }
+        } else if let Some(file) = &f.added_file {
+            // The just-saved file is the preview, not a new naming collision.
+            (file.clone(), None)
         } else {
             let ext = if f.summary.ext.is_empty() {
                 ".opus"

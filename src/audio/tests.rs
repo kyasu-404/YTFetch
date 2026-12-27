@@ -212,9 +212,13 @@ fn verified_opus_and_aac_preserve_custom_tags_and_block_duplicates() -> Result<(
         Some("Сохранение трека…")
     );
     let first = &lib.manifest()[0];
+    assert_eq!(imported.codec, "OPUS");
+    assert_eq!(first["bitrate"], imported.bitrate);
     assert_eq!(first["codec"], "opus");
     assert_eq!(first["file"], "Аудио.opus");
     assert_eq!(first["cover"], "320×180");
+    // The test artwork is much larger than the audio. It must not inflate the bitrate.
+    assert!((10_000..200_000).contains(&first["bitrate"].as_u64().unwrap()));
     assert_eq!(first["tags"]["TRACKNUMBER"], "2");
     assert_eq!(first["verified"], true);
     assert!(!lib.state.join("cache/00000000000").exists());
@@ -247,6 +251,8 @@ fn verified_opus_and_aac_preserve_custom_tags_and_block_duplicates() -> Result<(
     );
     let other = import("aaaaaaaaaaa", "Аудио", "歌手")?;
     assert!(other.csv_ok);
+    assert_eq!(other.codec, "AAC");
+    assert!((10_000..200_000).contains(&other.bitrate));
     assert_eq!(other.file, "Аудио [歌手].m4a");
     let from_disk = lib.folder_summary();
     assert_eq!(other.summary.by_vid, from_disk.by_vid);

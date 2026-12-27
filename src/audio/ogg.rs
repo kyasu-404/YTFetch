@@ -186,6 +186,7 @@ fn write_comments(out: &mut impl Write, serial: &[u8], packet: &[u8]) -> Result<
     Ok(seq)
 }
 
+/// Return the number of compressed audio bytes, excluding headers, tags and artwork.
 pub(super) fn package(
     source: &Path,
     target: &Path,
@@ -194,7 +195,7 @@ pub(super) fn package(
     size: (u32, u32),
     total: u64,
     task: &Task,
-) -> Result<()> {
+) -> Result<u64> {
     let mut input = BufReader::new(File::open(source)?);
     let mut out = BufWriter::new(File::create_new(target)?);
     let mut head = Page::read(&mut input)?;
@@ -209,6 +210,7 @@ pub(super) fn package(
     let serial = &head.0[14..18];
     let mut seq = write_comments(&mut out, serial, &packet)?;
     let mut position = 0;
+    let mut audio_bytes = 0;
     loop {
         task.check()?;
         let mut page = Page::read(&mut input)?;
@@ -216,6 +218,7 @@ pub(super) fn package(
         let last = page.0[5] & 4 != 0;
         let before = position;
         position += page.samples()?;
+        audio_bytes += page.payload().len() as u64;
         let granule = if last { total + delay } else { position };
         ensure!(
             (before..=position).contains(&granule),
@@ -239,7 +242,7 @@ pub(super) fn package(
         read_comments(&mut check)? == packet,
         "Ошибка записи тегов Opus."
     );
-    Ok(())
+    Ok(audio_bytes)
 }
 
 #[cfg(test)]
