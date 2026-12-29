@@ -6,7 +6,7 @@ use crate::{
     process,
     runtime::Runtime,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use mp4ameta::{Data, DataIdent, Fourcc, Tag};
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
@@ -41,7 +41,7 @@ fn download(
     snapshot: Option<&Snapshot>,
     task: &Task,
     refresh: impl FnOnce() -> Result<V>,
-    mut transfer: impl FnMut(&[&str]) -> Result<()>,
+    transfer: impl FnOnce(&[&str]) -> Result<()>,
 ) -> Result<Source> {
     task.check()?;
     task.status("Выбор аудиопотока…");
@@ -65,49 +65,12 @@ fn download(
         dir.canonicalize()?.starts_with(cache.canonicalize()?),
         "Неверная папка кэша."
     );
-    let template = format!(
-        "{}/source.%(ext)s",
-        dir.to_string_lossy().replace('%', "%%")
-    );
     let audio = dir.join(format!("source.{ext}"));
     task.status("Загрузка аудио и обложки…");
     task.progress(15);
-    for attempt in 0..2 {
-        task.check()?;
-        transfer(&[
-            "--no-simulate",
-            "--continue",
-            "--part",
-            "--no-overwrites",
-            "--write-thumbnail",
-            "--fixup",
-            "never",
-            "-f",
-            code,
-            "-o",
-            &template,
-        ])?;
-        if audio
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() > 0 && (size == 0 || size == m.len()))
-        {
-            break;
-        }
-        if audio.is_file() {
-            let discarded = tempfile::Builder::new()
-                .prefix("incomplete-")
-                .suffix(&format!(".{ext}"))
-                .tempfile_in(&dir)?;
-            let (_, path) = discarded.keep()?;
-            fs::rename(&audio, path)?;
-        }
-        ensure!(attempt == 0, "Не удалось получить аудиофайл целиком.");
-    }
-    let cover = ["webp", "jpg", "png", "jpeg", "avif"]
-        .into_iter()
-        .map(|ext| dir.join(format!("source.{ext}")))
-        .find(|path| path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
-        .context("Не получена обложка ролика. Файл в библиотеку не добавлен.")?;
+    request(&dir, code, None, transfer)?;
+    task.check()?;
+    let cover = cover_path(&dir)?;
     task.progress(70);
     Ok(Source {
         meta,
@@ -115,6 +78,164 @@ fn download(
         audio,
         cover,
     })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Audio,
+    Cover,
+}
+
+fn request(
+    dir: &Path,
+    code: &str,
+    only: Option<Part>,
+    transfer: impl FnOnce(&[&str]) -> Result<()>,
+) -> Result<()> {
+    let template = format!(
+        "{}/source.%(ext)s",
+        dir.to_string_lossy().replace('%', "%%")
+    );
+    let mut args = vec![
+        "--no-simulate",
+        "--continue",
+        "--part",
+        "--no-overwrites",
+        "--abort-on-unavailable-fragments",
+        if only == Some(Part::Audio) {
+            "--no-write-thumbnail"
+        } else {
+            "--write-thumbnail"
+        },
+        "--fixup",
+        "never",
+        "-f",
+        code,
+        "-o",
+        &template,
+    ];
+    if only == Some(Part::Cover) {
+        args.push("--skip-download");
+    }
+    transfer(&args)
+}
+
+fn cover_path(dir: &Path) -> Result<PathBuf> {
+    let mut empty = None;
+    for ext in ["webp", "jpg", "png", "jpeg", "avif"] {
+        let path = dir.join(format!("source.{ext}"));
+        match path.metadata() {
+            Ok(m) if m.is_file() && m.len() > 0 => return Ok(path),
+            Ok(m) if m.is_file() => empty = Some(path),
+            Ok(_) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    empty.context("Не получена обложка ролика. Файл в библиотеку не добавлен.")
+}
+
+#[derive(Debug)]
+struct Corrupt(&'static str);
+
+impl std::fmt::Display for Corrupt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Corrupt {}
+
+// Tool failures can also mean cancellation, access errors, a missing codec
+// or a full disk. Confirm input damage with a decode to the null muxer, with
+// no output file or tags involved, before removing anything from the cache.
+fn confirm_damage(rt: &Runtime, path: &Path, part: Part, task: &Task) -> Result<bool> {
+    task.check()?;
+    let mut cmd = process::command(rt.paths.get("ffmpeg").context("Не найден ffmpeg.")?);
+    cmd.args(["-nostdin", "-v", "error", "-xerror", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            if part == Part::Audio {
+                "0:a:0"
+            } else {
+                "0:v:0"
+            },
+            "-f",
+            "null",
+            "-",
+        ]);
+    let output = process::run(&mut cmd, 600, task)?;
+    let error = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+    Ok(!output.status.success()
+        && [
+            "invalid data found when processing input",
+            "corrupt input packet",
+            "file ended prematurely",
+            "moov atom not found",
+            "ebml header parsing failed",
+            "invalid image data",
+        ]
+        .iter()
+        .any(|marker| error.contains(marker)))
+}
+
+fn verified<T>(
+    rt: &mut Runtime,
+    source: &mut Source,
+    part: Part,
+    task: &Task,
+    verify: impl Fn(&Runtime, &Source) -> Result<T>,
+    transfer: impl FnOnce(&mut Runtime, &[&str]) -> Result<()>,
+) -> Result<T> {
+    let mut retry = Some(transfer);
+    loop {
+        task.check()?;
+        let path = match part {
+            Part::Audio => &source.audio,
+            Part::Cover => &source.cover,
+        };
+        let stat = fs::symlink_metadata(path)?;
+        ensure!(stat.is_file(), "Неверный файл кэша.");
+        let expected = source.format["filesize"].as_u64().unwrap_or_default();
+        let failure =
+            if stat.len() == 0 || (part == Part::Audio && expected > 0 && stat.len() != expected) {
+                Corrupt("Получен неполный файл.").into()
+            } else {
+                match verify(rt, source) {
+                    Ok(result) => return Ok(result),
+                    Err(error) => error,
+                }
+            };
+        task.check()?;
+        if !failure.is::<Corrupt>() && !confirm_damage(rt, path, part, task).unwrap_or(false) {
+            task.check()?;
+            return Err(failure);
+        }
+        task.check()?;
+        let dir = path.parent().context("Неверная папка кэша.")?;
+        let discarded = tempfile::Builder::new()
+            .prefix("incomplete-")
+            .tempfile_in(dir)?;
+        let (_, discarded) = discarded.keep()?;
+        fs::rename(path, discarded)?;
+        let Some(transfer) = retry.take() else {
+            return Err(failure);
+        };
+        task.status(match part {
+            Part::Audio => "Повторная загрузка повреждённой аудиодорожки…",
+            Part::Cover => "Повторная загрузка повреждённой обложки…",
+        });
+        task.check()?;
+        let code = source.format["format_id"]
+            .as_str()
+            .context("Не определён аудиопоток.")?;
+        request(dir, code, Some(part), |args| transfer(rt, args))?;
+        task.check()?;
+        if part == Part::Cover {
+            source.cover = cover_path(dir)?;
+        }
+    }
 }
 
 fn audio_stream(probe: &V) -> Result<&V> {
@@ -339,7 +460,8 @@ fn image(rt: &Runtime, path: &Path, stage: &Path, task: &Task) -> Result<(Vec<u8
         Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg)
     ) || image::load_from_memory(&raw).is_err()
     {
-        let png = stage.join("cover.png");
+        let conversion = tempfile::tempdir_in(stage)?;
+        let png = conversion.path().join("cover.png");
         ff(
             rt,
             &[
@@ -364,13 +486,16 @@ fn image(rt: &Runtime, path: &Path, stage: &Path, task: &Task) -> Result<(Vec<u8
     Ok((raw, (image.width(), image.height())))
 }
 
-pub(super) fn prepare(
-    rt: &Runtime,
-    source: &Source,
-    track: &Track<'_>,
-    stage: &Path,
-    task: &Task,
-) -> Result<(PathBuf, V)> {
+struct Audio {
+    opus: bool,
+    rate: u64,
+    channels: u64,
+    bitrate: u64,
+    duration: f64,
+    decoded: (u64, String),
+}
+
+fn inspect(rt: &Runtime, source: &Source, task: &Task) -> Result<Audio> {
     task.check()?;
     task.status("Проверка аудиопотока…");
     task.progress(74);
@@ -378,7 +503,7 @@ pub(super) fn prepare(
         meta,
         format,
         audio,
-        cover,
+        ..
     } = source;
     let probe = info(rt, audio, task)?;
     let stream = audio_stream(&probe)?;
@@ -401,13 +526,68 @@ pub(super) fn prepare(
     );
     let decoded = pcm(rt, audio, channels, task)?;
     let duration = decoded.0 as f64 / rate as f64;
+    let expected = seconds(&meta["duration"]).context("Неизвестна длительность ролика.")?;
+    if expected - duration >= 2.0 {
+        bail!(Corrupt("Аудиодорожка короче ролика."));
+    }
     ensure!(
-        seconds(&meta["duration"]).is_some_and(|s| (s - duration).abs() < 2.0),
+        (expected - duration).abs() < 2.0,
         "Длительность не совпадает с роликом."
     );
-    let tags = tags::make_tags(meta, track.title, track.artist, track.edits)?;
+    Ok(Audio {
+        opus,
+        rate,
+        channels,
+        bitrate: num(&stream["bit_rate"]),
+        duration,
+        decoded,
+    })
+}
+
+pub(super) fn prepare(
+    rt: &mut Runtime,
+    source: &mut Source,
+    track: &Track<'_>,
+    stage: &Path,
+    task: &Task,
+) -> Result<(PathBuf, V)> {
+    let vid = youtube_id(track.url)?;
+    let transfer = |rt: &mut Runtime, args: &[&str]| {
+        let _server = rt.server(task)?;
+        yt(rt, &vid, args, Some((15, 55)), 600, task).map(|_| ())
+    };
+    let Audio {
+        opus,
+        rate,
+        channels,
+        bitrate,
+        duration,
+        decoded,
+    } = verified(
+        rt,
+        source,
+        Part::Audio,
+        task,
+        |rt, src| inspect(rt, src, task),
+        transfer,
+    )?;
+    let tags = tags::make_tags(&source.meta, track.title, track.artist, track.edits)?;
     task.status("Подготовка обложки…");
-    let (picture, size) = image(rt, cover, stage, task)?;
+    let (picture, size) = verified(
+        rt,
+        source,
+        Part::Cover,
+        task,
+        |rt, src| image(rt, &src.cover, stage, task),
+        transfer,
+    )?;
+    let Source {
+        meta,
+        format,
+        audio,
+        ..
+    } = &*source;
+    let codec = if opus { "opus" } else { "aac" };
     let (w, h) = size;
     task.check()?;
     task.status("Упаковка аудио без перекодирования…");
@@ -451,9 +631,8 @@ pub(super) fn prepare(
     } else {
         tag_m4a(&target, &tags, &picture)?;
         // Use the AAC stream rate, never the size of the tagged container.
-        let bps = num(&stream["bit_rate"]);
-        if bps > 0 {
-            bps
+        if bitrate > 0 {
+            bitrate
         } else {
             (crate::media::rate(format) * 1000.).round() as u64
         }
@@ -534,9 +713,8 @@ mod tests {
         let cache = temp.path().join("100% music");
         let snapshot = Snapshot::new(metadata());
         let dir = cache.join("abcdefghijk/251_4");
-        let mut writes = 0;
         let task = Task::default();
-        let source = download(
+        let mut source = download(
             "abcdefghijk",
             &cache,
             Some(&snapshot),
@@ -549,13 +727,25 @@ mod tests {
                 );
                 let template = args.last().unwrap();
                 assert!(template.contains("100%% music"));
-                writes += 1;
-                fs::write(
-                    dir.join("source.webm"),
-                    if writes == 1 { "X" } else { "ABCD" },
-                )?;
+                assert!(args.contains(&"--abort-on-unavailable-fragments"));
+                fs::write(dir.join("source.webm"), "X")?;
                 fs::write(dir.join("source.webp"), "")?;
                 fs::write(dir.join("source.jpg"), "image")?;
+                Ok(())
+            },
+        )?;
+        verified(
+            &mut Runtime::default(),
+            &mut source,
+            Part::Audio,
+            &task,
+            |_, _| Ok(()),
+            |_, args| {
+                assert!(args.contains(&"--no-write-thumbnail"));
+                assert!(!args.contains(&"--skip-download"));
+                assert!(!dir.join("source.webm").exists());
+                assert_eq!(fs::read(dir.join("source.jpg"))?, b"image");
+                fs::write(dir.join("source.webm"), "ABCD")?;
                 Ok(())
             },
         )?;
@@ -566,6 +756,133 @@ mod tests {
             .find(|f| f.file_name().to_string_lossy().starts_with("incomplete-"))
             .unwrap();
         assert_eq!(fs::read(partial.path())?, b"X");
+        Ok(())
+    }
+
+    #[test]
+    fn decoder_confirms_corrupt_audio_then_cover_and_retries_only_the_failed_input() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let task = Task::default();
+        let mut rt = crate::audio::tests::runtime();
+        let mut source = Source {
+            meta: json!({"duration":1.0}),
+            format: json!({"format_id":"251","acodec":"opus"}),
+            audio: dir.join("source.webm"),
+            cover: dir.join("source.webp"),
+        };
+        fs::write(&source.audio, "invalid ebml header")?;
+        fs::write(&source.cover, "invalid webp")?;
+        let audio = verified(
+            &mut rt,
+            &mut source,
+            Part::Audio,
+            &task,
+            |rt, src| inspect(rt, src, &task),
+            |rt, args| {
+                assert!(args.contains(&"--no-write-thumbnail"));
+                assert_eq!(fs::read(dir.join("source.webp"))?, b"invalid webp");
+                assert!(!dir.join("source.webm").exists());
+                ff(
+                    rt,
+                    &[
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "sine=duration=1",
+                        "-c:a",
+                        "libopus",
+                        &dir.join("source.webm").to_string_lossy(),
+                    ],
+                    &task,
+                )?;
+                Ok(())
+            },
+        )?;
+        assert_eq!(audio.decoded.0, 48000);
+        let hash = digest(&source.audio, &task)?;
+        let (_, size) = verified(
+            &mut rt,
+            &mut source,
+            Part::Cover,
+            &task,
+            |rt, src| image(rt, &src.cover, dir, &task),
+            |_, args| {
+                assert!(args.contains(&"--skip-download") && args.contains(&"--write-thumbnail"));
+                assert!(!dir.join("source.webp").exists());
+                assert_eq!(digest(&dir.join("source.webm"), &task)?, hash);
+                image::RgbImage::new(32, 24).save(dir.join("source.jpg"))?;
+                Ok(())
+            },
+        )?;
+        assert_eq!(size, (32, 24));
+        assert_eq!(source.cover, dir.join("source.jpg"));
+        assert_eq!(digest(&source.audio, &task)?, hash);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_damage_quarantines_second_bad_copy_without_a_third_transfer() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut source = Source {
+            meta: metadata(),
+            format: metadata()["formats"][0].clone(),
+            audio: temp.path().join("source.webm"),
+            cover: temp.path().join("source.jpg"),
+        };
+        fs::write(&source.audio, "A")?;
+        fs::write(&source.cover, "good")?;
+        let mut attempts = 0;
+        let result = verified(
+            &mut Runtime::default(),
+            &mut source,
+            Part::Audio,
+            &Task::default(),
+            |_, _| Ok(()),
+            |_, _| {
+                attempts += 1;
+                fs::write(temp.path().join("source.webm"), "B")?;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+        assert!(!source.audio.exists());
+        assert_eq!(fs::read(source.cover)?, b"good");
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_and_missing_tools_do_not_evict_cache_entries() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut source = Source {
+            meta: metadata(),
+            format: metadata()["formats"][0].clone(),
+            audio: temp.path().join("source.webm"),
+            cover: temp.path().join("source.jpg"),
+        };
+        fs::write(&source.audio, "ABCD")?;
+        fs::write(&source.cover, "good")?;
+        let task = Task::default();
+        for cancel in [false, true] {
+            let result = verified(
+                &mut Runtime::default(),
+                &mut source,
+                Part::Audio,
+                &task,
+                |rt, src| {
+                    if cancel {
+                        task.cancel();
+                        bail!(Corrupt("cancelled"));
+                    }
+                    inspect(rt, src, &task)
+                },
+                |_, _| panic!("unexpected transfer"),
+            );
+            assert!(result.is_err());
+            assert_eq!(fs::read(&source.audio)?, b"ABCD");
+            assert_eq!(fs::read(&source.cover)?, b"good");
+        }
         Ok(())
     }
 

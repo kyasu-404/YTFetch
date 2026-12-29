@@ -95,7 +95,7 @@ pub fn publish(tmp: &Path, end: &Path, checksum: &str, prefix: &str, task: &Task
         digest(partial.path(), task)? == checksum,
         "Копия не прошла проверку. Повторите сохранение."
     );
-    task.check()?;
+    task.seal()?;
     partial.persist_noclobber(end).map_err(|e| e.error)?;
     Ok(())
 }
@@ -203,7 +203,7 @@ pub fn choose(formats: &V, aac_only: bool) -> Result<&V> {
         .context("Нет доступной отдельной дорожки Opus или AAC. Видеопоток не загружен.")
 }
 
-fn tool(rt: &Runtime, name: &str) -> Result<Command> {
+pub(crate) fn tool(rt: &Runtime, name: &str) -> Result<Command> {
     let mut command = process::command(
         rt.paths
             .get(name)

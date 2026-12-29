@@ -20,7 +20,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
 };
-pub use updater::{apply, cleanup_stale, stage};
+pub use updater::{GuiStartup, apply, cleanup_stale, stage};
 
 pub const MODES: [(&str, &str); 3] = [
     ("auto", "Автоматический"),
@@ -351,6 +351,7 @@ impl Runtime {
         let mut checkpoint = active.clone();
         let mut selected = active.clone();
         for key in ["deno", "yt-dlp", "ffmpeg", "plugin", "server"] {
+            task.check()?;
             task.status(format!("Проверка · {key}"));
             if let Some(entry) = rt.select(key, &active, &previous, task)? {
                 // Preserve completed first-time installs if later downloads fail.
@@ -388,6 +389,7 @@ impl Runtime {
                 selected.insert(key.into(), entry);
             }
         }
+        task.check()?;
         if mode != "system" {
             if selected != active {
                 if !active.is_empty() {
@@ -399,8 +401,10 @@ impl Runtime {
             if updates {
                 rt.update(&mut selected, &mut previous, task)?;
             }
+            task.check()?;
             prune(&data(), &selected, &previous);
         }
+        task.check()?;
         rt.save_diagnostics()?;
         Ok(rt)
     }
@@ -485,7 +489,7 @@ impl Runtime {
         let before = self.notes.len();
         let available = || -> Result<Option<Value>> {
             let release = latest(REPO, task)?;
-            if let Some(tag) = release["tag_name"].as_str()
+            if let Some(tag) = releases::stable_tag(&release)
                 && version(tag)? > version(env!("CARGO_PKG_VERSION"))?
             {
                 return Ok(Some(release));
@@ -496,7 +500,7 @@ impl Runtime {
             Ok(release) => {
                 result.checked = true;
                 if auto_install && let Some(rel) = release.as_ref() {
-                    match stage(rel, task) {
+                    match updater::stage_auto(rel, task) {
                         Ok(()) => result.restart = true,
                         Err(e) => self
                             .notes

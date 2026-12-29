@@ -90,6 +90,8 @@ fn atomic_copy_is_verified_before_publication() -> Result<()> {
     fs::write(&end, b"protected")?;
     assert!(media::publish(&src, &end, &hash, ".music-", &t).is_err());
     assert_eq!(fs::read(&end)?, b"protected");
+    assert!(!t.cancellable());
+    let t = Task::default();
     t.cancel();
     assert!(media::digest(&src, &t).is_err());
     assert!(media::publish(&src, &dir.path().join("other"), &hash, ".music-", &t).is_err());
@@ -114,6 +116,17 @@ fn cancellation_terminates_running_command() {
     .unwrap_err();
     assert!(err.to_string().contains("отменена"));
     assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn tools_never_inherit_github_tokens() {
+    let cmd = process::command(Path::new("yt-dlp.exe"));
+    for key in ["GH_TOKEN", "GITHUB_TOKEN"] {
+        assert!(
+            cmd.get_envs()
+                .any(|(name, value)| name == key && value.is_none())
+        );
+    }
 }
 
 #[test]

@@ -73,6 +73,30 @@ pub(super) fn style(ctx: &Context, dark: bool) {
         v.weak_text_color = Some(c(0x596777, 0xa8b3bd));
     });
 }
+pub(super) fn theme_button(ui: &mut Ui, side: f32) -> egui::Response {
+    let response = ui.add(Button::new(egui::Atoms::default()).min_size(Vec2::splat(side)));
+    let center = response.rect.center();
+    let stroke = Stroke::new(1.5_f32, ui.style().interact(&response).text_color());
+    let painter = ui.painter();
+    if ui.visuals().dark_mode {
+        painter.circle_stroke(center, 3.5_f32, stroke);
+        for i in 0..8 {
+            let dir = Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+            painter.line_segment([center + dir * 6., center + dir * 8.], stroke);
+        }
+    } else {
+        // Two circular arcs meet at the tips of the crescent.
+        let arc = |i: i32| Vec2::angled(i as f32 * std::f32::consts::PI / 16.) * 7.;
+        let outer = (0..=24).map(|i| center + arc(i));
+        let inner = (9..16).rev().map(|i| center + egui::vec2(7., -7.) + arc(i));
+        painter.add(egui::Shape::closed_line(
+            outer.chain(inner).collect(),
+            stroke,
+        ));
+    }
+    response.on_hover_text("Переключить тему")
+}
+
 pub(super) fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(ui.visuals().window_fill)
@@ -240,45 +264,4 @@ pub(super) fn segmented(ui: &mut Ui, labels: [&str; 2], current: usize) -> Optio
         }
     });
     clicked
-}
-
-/// egui does not use Windows font linking. Prefer a Japanese face for the
-/// shared Han characters and full-width punctuation in titles.
-pub(super) fn fonts(ctx: &Context) {
-    let Some(windows) = std::env::var_os("WINDIR") else {
-        return;
-    };
-    let mut fonts = egui::FontDefinitions::default();
-    let dir = PathBuf::from(windows).join("Fonts");
-    let cjk = [
-        "YuGothM.ttc",
-        "YuGothR.ttc",
-        "meiryo.ttc",
-        "msgothic.ttc",
-        "msyh.ttc",
-        "msjh.ttc",
-        "simsun.ttc",
-        "malgun.ttf",
-    ]
-    .into_iter()
-    .find(|name| dir.join(name).is_file());
-    for name in [Some("seguisym.ttf"), cjk, Some("segoeui.ttf")]
-        .into_iter()
-        .flatten()
-    {
-        if let Ok(bytes) = std::fs::read(dir.join(name)) {
-            let mut font = egui::FontData::from_owned(bytes);
-            if name.starts_with("YuGoth") {
-                // Align Yu Gothic's punctuation and ideographs with Segoe UI.
-                font.tweak.y_offset_factor = 0.29;
-            }
-            fonts.font_data.insert(name.into(), font.into());
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, name.into());
-        }
-    }
-    ctx.set_fonts(fonts);
 }

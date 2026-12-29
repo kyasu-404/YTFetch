@@ -11,13 +11,23 @@ use std::{
     env, fmt,
     io::{Read, Write},
     path::Path,
-    sync::LazyLock,
+    sync::{LazyLock, mpsc},
     time::Duration,
 };
 use url::Url;
 
 pub(super) const REPO: &str = "kyasu-404/YTFetch";
 const AGENT: &str = concat!("YTFetch/", env!("CARGO_PKG_VERSION"));
+
+// Component tags follow different schemes. Only YTFetch uses exact stable tags.
+pub(super) fn stable_tag(release: &Value) -> Option<&str> {
+    static STABLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$").unwrap()
+    });
+    let tag = release["tag_name"].as_str()?;
+    (release["draft"] != true && release["prerelease"] != true && STABLE.is_match(tag))
+        .then_some(tag)
+}
 
 pub(super) fn version(s: &str) -> Result<Vec<u64>> {
     static RE: LazyLock<Regex> =
@@ -95,6 +105,34 @@ fn check_cache(path: &Path, now: i64) -> Result<()> {
     Ok(())
 }
 
+// A stalled blocking socket must not hold the setup lock or a staging file
+// after cancellation. Only the network reader may outlive the operation.
+fn receive<T>(rx: &mpsc::Receiver<T>, task: &Task) -> Result<T> {
+    loop {
+        task.check()?;
+        match rx.recv_timeout(Duration::from_millis(75)) {
+            Ok(value) => {
+                task.check()?;
+                return Ok(value);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Загрузка прервана."),
+        }
+    }
+}
+
+fn request<T: Send + 'static>(
+    task: &Task,
+    work: impl FnOnce() -> reqwest::Result<T> + Send + 'static,
+) -> Result<T> {
+    task.check()?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    Ok(receive(&rx, task)?.map_err(reqwest::Error::without_url)?)
+}
+
 pub(super) fn latest(repo: &str, task: &Task) -> Result<Value> {
     task.check()?;
     let token = ["GITHUB_TOKEN", "GH_TOKEN"]
@@ -119,8 +157,7 @@ pub(super) fn latest(repo: &str, task: &Task) -> Result<Value> {
     if let Some(token) = token {
         req = req.bearer_auth(token);
     }
-    let response = req.send()?;
-    task.check()?;
+    let response = request(task, move || req.send())?;
     let code = response.status().as_u16();
     if let Some(until) = retry_time(code, response.headers(), Local::now().timestamp()) {
         let _ = write_json(&cache, &json!({"until":until,"code":code}));
@@ -130,7 +167,7 @@ pub(super) fn latest(repo: &str, task: &Task) -> Result<Value> {
         return Ok(Value::Null);
     }
     ensure!(response.status().is_success(), "HTTP {code}");
-    let release: Value = response.json()?;
+    let release: Value = request(task, move || response.json())?;
     ensure!(release.is_object(), "Некорректный ответ GitHub API.");
     Ok(release)
 }
@@ -187,10 +224,7 @@ pub(super) fn download((url, sha): (String, String), path: &Path, task: &Task) -
         .connect_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(30))
         .build()?;
-    let response = client
-        .get(url)
-        .send()
-        .map_err(reqwest::Error::without_url)?;
+    let response = request(task, move || client.get(url).send())?;
     ensure!(
         allowed(response.url(), true),
         "Неизвестный источник файла после перенаправления."
@@ -205,7 +239,7 @@ pub(super) fn download((url, sha): (String, String), path: &Path, task: &Task) -
 }
 
 fn save(
-    mut source: impl Read,
+    mut source: impl Read + Send + 'static,
     size: Option<u64>,
     expected: &str,
     path: &Path,
@@ -214,17 +248,29 @@ fn save(
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let mut file =
         tempfile::NamedTempFile::new_in(path.parent().context("Нет каталога для загрузки.")?)?;
-    let mut buffer = vec![0; 512 * 1024];
+    let (tx, rx) = mpsc::sync_channel(2);
+    std::thread::spawn(move || {
+        loop {
+            let mut buffer = vec![0; 64 * 1024];
+            let chunk = source.read(&mut buffer).map(|n| {
+                buffer.truncate(n);
+                buffer
+            });
+            let eof = !chunk.as_ref().is_ok_and(|buf| !buf.is_empty());
+            if tx.send(chunk).is_err() || eof {
+                break;
+            }
+        }
+    });
     let mut seen = None;
     let mut bytes = 0u64;
     loop {
-        task.check()?;
-        let n = source.read(&mut buffer)?;
-        if n == 0 {
+        let buffer = receive(&rx, task)??;
+        if buffer.is_empty() {
             break;
         }
-        file.write_all(&buffer[..n])?;
-        bytes += n as u64;
+        file.write_all(&buffer)?;
+        bytes += buffer.len() as u64;
         if let Some(total) = size.filter(|t| *t > 0) {
             let percent = (bytes.saturating_mul(100) / total).min(100);
             if seen != Some(percent) {
@@ -247,6 +293,20 @@ fn save(
 mod tests {
     use super::*;
     use std::{fs, io};
+
+    #[test]
+    fn app_updates_only_accept_exact_stable_tags() {
+        for tag in ["v2.0.0-rc.1", "v2.0.1+build", "v02.1.0", "v1.2", "2.0.0"] {
+            assert!(stable_tag(&json!({"tag_name": tag})).is_none());
+        }
+        let mut release = json!({"tag_name": "v2.0.1"});
+        assert_eq!(stable_tag(&release), Some("v2.0.1"));
+        for field in ["draft", "prerelease"] {
+            release[field] = true.into();
+            assert!(stable_tag(&release).is_none());
+            release[field] = false.into();
+        }
+    }
 
     #[test]
     fn versions_ignore_trailing_zeros_and_build_labels() -> Result<()> {
@@ -313,6 +373,27 @@ mod tests {
         assert!(asset(&release, "test").is_err());
         release["assets"][0]["digest"] = format!("sha256:{}", "a".repeat(64)).into();
         assert_eq!(asset(&release, "test")?.1, "a".repeat(64));
+        Ok(())
+    }
+
+    #[test]
+    fn setup_cancel_drops_staging_even_while_network_read_is_stalled() -> Result<()> {
+        struct Stalled(Task, mpsc::Receiver<()>);
+        impl Read for Stalled {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.0.cancel();
+                let _ = self.1.recv_timeout(Duration::from_secs(5));
+                Ok(0)
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let task = Task::default();
+        let (resume, wait) = mpsc::channel();
+        let path = dir.path().join("package.zip");
+        let err = save(Stalled(task.clone(), wait), None, "", &path, &task).unwrap_err();
+        assert!(err.to_string().contains("отменена"));
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        resume.send(())?;
         Ok(())
     }
 

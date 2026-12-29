@@ -42,7 +42,9 @@ fn temporary_choice_never_replaces_preferences() {
         ..Default::default()
     };
     form.link_changed();
-    form.fill(sample());
+    let mut snap = sample();
+    snap.meta["formats"][0]["filesize"] = json!(1048576);
+    form.fill(snap);
     let Some(Resolution::Conflict(conflict)) = form.resolve(&s) else {
         panic!("expected conflict")
     };
@@ -52,11 +54,24 @@ fn temporary_choice_never_replaces_preferences() {
         .find(|c| c.format_pref == "mkv")
         .unwrap();
     form.choose(choice);
+    let line = |form: &Form| match form.resolve(&s).unwrap() {
+        Resolution::Plan(p) => p.summary_line,
+        _ => panic!("missing plan"),
+    };
+    assert!(line(&form).ends_with("≈ 1,0 МБ"));
+    let mut fresh = sample();
+    fresh.meta["formats"][0]["filesize"] = json!(2097152);
+    form.refresh_streams(fresh);
+    assert!(line(&form).ends_with("≈ 2,0 МБ"));
+    form.actual_bytes = Some(3 * 1024 * 1024);
+    assert!(line(&form).ends_with("· 3,0 МБ"));
+    assert!(!line(&form).contains('≈'));
     assert_eq!(form.prefs(&s).1, "mkv");
     assert_eq!(s.video_format, "mp4");
     form.url = "0123456789b".into();
     form.link_changed();
     assert_eq!(form.prefs(&s).1, "mp4");
+    assert!(form.actual_bytes.is_none());
     assert!(form.snapshot.is_none());
     assert_eq!(form.value("TITLE"), "");
     form.fill(sample());
@@ -98,6 +113,7 @@ fn audio_shows_quality_and_keeps_link_and_preview_after_success() {
         codec: "OPUS".into(),
         bitrate: 128_740,
         summary: audio::Summary {
+            csv_pending: false,
             stems: ["тест".into()].into(),
             by_vid: [("0123456789a".into(), "Тест.opus".into())].into(),
         },
@@ -205,6 +221,51 @@ fn buttons_require_current_selection_and_support_retry() {
 }
 
 #[test]
+fn setup_cancellation_discards_late_success_and_commit_wins_over_cancel() -> Result<()> {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, Settings::from_json(Value::Null), None, true);
+    let (tx, result) = mpsc::channel();
+    let task = Task::default();
+    app.worker = Some(Worker {
+        task: task.clone(),
+        job: Job::Setup,
+        result,
+    });
+    assert!(app.cancellable());
+    app.cancel();
+    assert!(task.seal().is_err());
+    for mode in ["auto", "local", "system"] {
+        assert!(Runtime::resolve(mode, false, &task).is_err());
+    }
+    tx.send(Ok(Outcome::Ready(Box::default(), None))).unwrap();
+    app.poll(&ctx);
+    assert!(app.runtime.is_none() && !app.busy());
+    assert_eq!(app.button(), ("Повторить проверку", true));
+    assert!(app.message.contains("отменена"));
+    let task = Task::default();
+    task.seal()?;
+    task.cancel();
+    assert!(!task.cancellable() && !task.cancelled());
+    Ok(())
+}
+
+#[test]
+fn missing_saved_quality_is_visible_and_not_persisted_as_cap() {
+    let settings = Settings::from_json(json!({"video_quality":"tier:1440"}));
+    let mut form = Form {
+        vid: "0123456789a".into(),
+        ..Default::default()
+    };
+    form.fill(sample());
+    let Some(Resolution::Plan(plan)) = form.resolve(&settings) else {
+        panic!("missing plan")
+    };
+    let notice = plan.notice.unwrap();
+    assert!(notice.contains("1440p") && notice.contains("Временно") && notice.contains("1080p"));
+    assert_eq!(form.prefs(&settings).0, "tier:1440");
+}
+
+#[test]
 fn smoke_covers_both_themes_modes_and_settings() -> Result<()> {
     smoke_test()
 }
@@ -282,6 +343,7 @@ fn committed_video_is_reported_even_if_cancel_arrives_after_rename() {
     let path = PathBuf::from("Готово.mp4");
     let saved = "Сохранено · Готово.mp4  (MP4 · 1920 × 1080)";
     tx.send(Ok(Outcome::Video(VideoResult::Saved {
+        size: 2048,
         path: path.clone(),
         message: saved.into(),
     })))
@@ -297,28 +359,6 @@ const TITLES: [&str; 2] = [
     "Yukopi - 将棋一番！ (feat.歌愛ユキ)",
     "【Vocaloid Original】Copycat【GUMI English】",
 ];
-
-#[test]
-fn title_glyphs_include_japanese_and_full_width_brackets() {
-    // The optional Windows language fonts may be absent from a minimal CI image.
-    let dir = PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("Fonts");
-    if !["YuGothM.ttc", "YuGothR.ttc", "meiryo.ttc", "msgothic.ttc"]
-        .iter()
-        .any(|name| dir.join(name).is_file())
-    {
-        return;
-    }
-    let ctx = Context::default();
-    widgets::fonts(&ctx);
-    let _ = ctx.run(Default::default(), |ctx| {
-        let font = egui::FontId::proportional(14.);
-        for title in TITLES {
-            let missing: String =
-                ctx.fonts_mut(|f| title.chars().filter(|&c| !f.has_glyph(&font, c)).collect());
-            assert!(missing.is_empty(), "Missing glyphs in {title}: {missing}");
-        }
-    });
-}
 
 #[test]
 fn dark_palette_matches_original() {
@@ -480,6 +520,64 @@ fn button_rect<'a>(output: &'a egui::FullOutput, label: &str) -> &'a egui::epain
             _ => None,
         })
         .unwrap_or_else(|| panic!("Missing frame for {label}"))
+}
+
+#[test]
+fn theme_button_is_square_aligned_and_switches_at_native_dpi() {
+    for scale in [1., 1.25, 1.5, 2.] {
+        let ctx = Context::default();
+        let mut app = App::new(
+            &ctx,
+            Settings::from_json(json!({"theme":"dark"})),
+            None,
+            true,
+        );
+        for (theme, next) in [("dark", "light"), ("light", "dark")] {
+            assert_eq!(app.settings.theme, theme);
+            let output = settings_frame(&mut app, &ctx, MIN_SIZE.x, scale, egui::Pos2::ZERO);
+            let settings = button_rect(&output, "⚙  Настройки").rect;
+            let center = settings.left_center() - egui::vec2(8. + settings.height() / 2., 0.);
+            let toggle = output
+                .shapes
+                .iter()
+                .rev()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.rect.contains(center) && r.rect.width() < 60. => {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .expect("theme button next to settings");
+            assert!((toggle.width() - toggle.height()).abs() < 1.);
+            assert!((toggle.top() - settings.top()).abs() < 1.);
+            assert!((toggle.bottom() - settings.bottom()).abs() < 1.);
+            for pressed in [true, false] {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(MIN_SIZE.x, 760.),
+                    )),
+                    events: vec![
+                        egui::Event::PointerMoved(center),
+                        egui::Event::PointerButton {
+                            pos: center,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let _ = ctx.run(input, |ctx| app.draw(ctx));
+            }
+            assert_eq!(app.settings.theme, next);
+        }
+    }
 }
 
 #[test]

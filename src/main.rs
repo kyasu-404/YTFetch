@@ -13,7 +13,7 @@ use anyhow::{Result, ensure};
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, Ordering},
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -31,7 +31,7 @@ fn data() -> PathBuf {
 
 #[derive(Clone, Default)]
 pub struct Task {
-    stop: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
     updates: Arc<Mutex<Updates>>,
     console: bool,
 }
@@ -40,8 +40,12 @@ pub struct Task {
 struct Updates {
     status: Option<String>,
     progress: Option<u8>,
+    refreshed: Option<media::Snapshot>,
 }
 impl Task {
+    const ACTIVE: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const COMMITTING: u8 = 2;
     pub fn status(&self, s: impl Into<String>) {
         let s = s.into();
         if self.console {
@@ -53,10 +57,28 @@ impl Task {
         self.updates.lock().unwrap().progress = Some(pct.min(100));
     }
     pub fn cancel(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.state.compare_exchange(
+            Self::ACTIVE,
+            Self::CANCELLED,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+    pub fn cancellable(&self) -> bool {
+        self.state.load(Ordering::Relaxed) == Self::ACTIVE
+    }
+    // Whichever wins, cancellation or commit, is final for this operation.
+    pub fn seal(&self) -> Result<()> {
+        let _ = self.state.compare_exchange(
+            Self::ACTIVE,
+            Self::COMMITTING,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        self.check()
     }
     pub fn cancelled(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        self.state.load(Ordering::Relaxed) == Self::CANCELLED
     }
     pub fn check(&self) -> Result<()> {
         ensure!(!self.cancelled(), "Операция отменена.");
@@ -86,6 +108,8 @@ struct Options {
     rolled_back: bool,
     #[arg(long, hide = true)]
     apply_update: bool,
+    #[arg(long, hide = true)]
+    update_parent: Option<u32>,
     #[arg(value_name = "URL [НАЗВАНИЕ ИСПОЛНИТЕЛЬ]")]
     track: Vec<String>,
 }
@@ -125,17 +149,19 @@ fn run(options: Options) -> Result<()> {
         settings.mode = mode;
     }
     if options.rolled_back {
-        settings.auto_install = false;
-        settings.save()?;
         rfd::MessageDialog::new()
             .set_title("YTFetch")
             .set_level(rfd::MessageLevel::Warning)
-            .set_description("Обновление не запустилось. Возвращена предыдущая версия.")
+            .set_description("Обновление не удалось. Сохранена предыдущая версия.")
             .show();
     }
     let directory = options.directory.map(std::path::absolute).transpose()?;
     if options.track.is_empty() && !options.diagnose {
-        return app::launch(settings, directory);
+        let startup = options
+            .update_parent
+            .map(runtime::GuiStartup::open)
+            .transpose()?;
+        return app::launch(settings, directory, startup);
     }
     ensure!(
         matches!(options.track.len(), 0 | 1 | 3) && options.track.iter().all(|v| !v.is_empty()),
@@ -186,11 +212,14 @@ fn main() -> std::process::ExitCode {
         }
     }
     let options = Options::parse();
-    let silent = options.diagnose || options.smoke_test || !options.track.is_empty();
-    let smoke = options.smoke_test;
+    let silent = options.diagnose
+        || options.smoke_test
+        || options.update_parent.is_some()
+        || !options.track.is_empty();
+    let log_error = !options.smoke_test && !options.apply_update;
     if let Err(e) = run(options) {
         let msg = friendly(&e);
-        if !smoke {
+        if log_error {
             let _ = std::fs::create_dir_all(data());
             let _ = std::fs::write(data().join("last-error.txt"), &msg);
         }

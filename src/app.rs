@@ -21,6 +21,7 @@ struct Form {
     dirty: HashSet<String>,
     advanced: bool,
     added_file: Option<String>,
+    actual_bytes: Option<u64>,
     quality: Option<String>,
     format: Option<String>,
     failed: bool,
@@ -40,6 +41,7 @@ impl Form {
         true
     }
     fn clear_metadata(&mut self) {
+        self.actual_bytes = None;
         self.added_file = None;
         self.snapshot = None;
         self.summary = Default::default();
@@ -53,9 +55,7 @@ impl Form {
             return;
         }
         self.clear_metadata();
-        self.summary = media::summary(&snap.meta);
-        self.catalog = Some(video::analyze_formats(&snap.meta));
-        self.snapshot = Some(snap);
+        self.refresh_streams(snap);
         self.update_tags();
     }
     fn update_tags(&mut self) {
@@ -65,6 +65,14 @@ impl Form {
                 tags.insert(k.clone(), self.value(k).into());
             }
             self.tags = tags;
+        }
+    }
+    // The worker has confirmed the same stream IDs. Keep this clip's temporary choice.
+    fn refresh_streams(&mut self, snap: Snapshot) {
+        if snap.meta["id"] == self.vid {
+            self.summary = media::summary(&snap.meta);
+            self.catalog = Some(video::analyze_formats(&snap.meta));
+            self.snapshot = Some(snap);
         }
     }
     fn value(&self, k: &str) -> &str {
@@ -98,6 +106,7 @@ impl Form {
         Ok(edits)
     }
     fn choose(&mut self, choice: &video::ConflictChoice) {
+        self.actual_bytes = None;
         self.quality = Some(choice.quality_pref.clone());
         self.format = Some(choice.format_pref.clone());
     }
@@ -109,10 +118,18 @@ impl Form {
     }
     fn resolve(&self, s: &Settings) -> Option<Resolution> {
         let (q, f) = self.prefs(s);
-        video::resolve_selection(self.catalog.as_ref()?, q, f)
+        let mut resolution = video::resolve_selection(self.catalog.as_ref()?, q, f)?;
+        if let Resolution::Plan(plan) = &mut resolution
+            && self.actual_bytes.is_some()
+        {
+            plan.summary_line = plan.candidate.summary(self.actual_bytes);
+        }
+        Some(resolution)
     }
 }
 
+mod folders;
+mod fonts;
 mod options;
 mod ui;
 mod widgets;
@@ -133,6 +150,7 @@ enum Outcome {
     Restart,
     Preview(Snapshot, Option<image::RgbaImage>),
     Added(audio::Imported),
+    Exported,
     Video(VideoResult),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -140,6 +158,7 @@ enum Job {
     Setup,
     Preview,
     Audio,
+    Export,
     Video,
     Restart,
 }
@@ -174,12 +193,14 @@ struct App {
     library: audio::Summary,
     csv_pending: bool,
     videos: (HashSet<String>, usize),
+    files: folders::Background,
     pending: Option<Instant>,
     worker: Option<Worker>,
     message: String,
     tone: Tone,
     percent: u8,
     diagnostics: String,
+    fonts: fonts::Fallback,
     logo: TextureHandle,
     cover: Option<TextureHandle>,
     dpi: f32,
@@ -188,6 +209,7 @@ struct App {
     applied_theme: Option<(bool, bool)>,
     fit: bool,
     min_size: Option<egui::Vec2>,
+    startup: Option<runtime::GuiStartup>,
 }
 
 fn texture(ctx: &Context, name: &str, img: image::RgbaImage) -> TextureHandle {
@@ -204,7 +226,7 @@ fn now() -> f64 {
 
 impl App {
     fn new(ctx: &Context, settings: Settings, dir: Option<PathBuf>, smoke: bool) -> Self {
-        widgets::fonts(ctx);
+        let fonts = fonts::Fallback::new(ctx);
         let logo = image::load_from_memory(include_bytes!("logo.png"))
             .expect("logo.png")
             .into_rgba8();
@@ -220,12 +242,14 @@ impl App {
             library: Default::default(),
             csv_pending: false,
             videos: Default::default(),
+            files: Default::default(),
             pending: None,
             worker: None,
             message: "Подготовка приложения…".into(),
             tone: Tone::Normal,
             percent: 0,
             diagnostics: "Проверка ещё не завершена.".into(),
+            fonts,
             logo: texture(ctx, "logo", logo),
             cover: None,
             dpi: ctx.native_pixels_per_point().unwrap_or(1.0),
@@ -234,6 +258,7 @@ impl App {
             applied_theme: None,
             fit: true,
             min_size: None,
+            startup: None,
         };
         if !smoke {
             app.scan();
@@ -242,13 +267,8 @@ impl App {
         app
     }
     fn save(&mut self) {
-        if !self.smoke
-            && let Err(e) = self.settings.save()
-        {
-            self.note(
-                Tone::Warn,
-                format!("Настройки не сохранены. {}", friendly(&e)),
-            );
+        if !self.smoke {
+            self.files.save(self.settings.clone());
         }
     }
     fn note(&mut self, tone: Tone, msg: impl Into<String>) {
@@ -261,26 +281,19 @@ impl App {
     fn folder(&self) -> &Path {
         &self.folders[self.index()]
     }
-    fn scan(&mut self) {
-        if self.smoke {
-            return;
-        }
-        if self.settings.video() {
-            self.videos = video::video_folder_summary(self.folder());
-        } else {
-            self.library = audio::Library::new(self.folder()).folder_summary();
-        }
-    }
     fn change(&mut self, path: PathBuf) {
-        if !path.is_dir() {
-            self.note(Tone::Warn, "Выбранная папка недоступна.");
-            return;
-        }
         self.settings.remember(&path);
         let idx = self.index();
-        if !self.settings.video() && self.folders[idx] != path {
-            self.csv_pending = false;
-            self.form.added_file = None;
+        if self.folders[idx] != path {
+            self.saved[idx] = None;
+            if self.settings.video() {
+                self.videos = Default::default();
+                self.form.actual_bytes = None;
+            } else {
+                self.library = Default::default();
+                self.csv_pending = false;
+                self.form.added_file = None;
+            }
         }
         self.folders[idx] = path;
         self.save();
@@ -304,8 +317,7 @@ impl App {
         self.busy() && self.job() != Some(Job::Preview)
     }
     fn cancellable(&self) -> bool {
-        matches!(self.job(), Some(Job::Preview | Job::Audio | Job::Video))
-            && self.worker.as_ref().is_some_and(|w| !w.task.cancelled())
+        self.worker.as_ref().is_some_and(|w| w.task.cancellable())
     }
     fn cancel(&mut self) {
         if self.cancellable() {
@@ -338,6 +350,7 @@ impl App {
         self.diagnostics = "Идёт проверка компонентов…".into();
         self.message.clone_from(&self.diagnostics);
         self.start(Job::Setup, move |task| {
+            task.check()?;
             let _guard = media::lock(&data())?;
             let mut rt = Runtime::resolve(&s.mode, check, task)?;
             let mut checked = None;
@@ -350,6 +363,7 @@ impl App {
                     checked = Some(app.release);
                 }
             }
+            task.check()?;
             Ok(Outcome::Ready(Box::new(rt), checked))
         });
     }
@@ -425,6 +439,7 @@ impl App {
             let (q, f) = (q.to_owned(), f.to_owned());
             let vid = form.vid.clone();
             let snap = form.snapshot.clone();
+            self.form.actual_bytes = None;
             self.note(Tone::Normal, "Подготовка загрузки…");
             self.start(Job::Video, move |task| {
                 video::download_video(&mut rt, &vid, &plan, &folder, snap.as_ref(), (&q, &f), task)
@@ -457,8 +472,12 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &Context) {
+        self.poll_files(ctx);
         if let Some(worker) = &self.worker {
             let updates = std::mem::take(&mut *worker.task.updates.lock().unwrap());
+            if let Some(snapshot) = updates.refreshed {
+                self.form.refresh_streams(snapshot);
+            }
             if let Some(text) = updates.status
                 && !worker.task.cancelled()
             {
@@ -476,9 +495,15 @@ impl App {
             };
             if let Some(result) = result {
                 let w = self.worker.take().unwrap();
+                if let Some(snapshot) = w.task.updates.lock().unwrap().refreshed.take() {
+                    self.form.refresh_streams(snapshot);
+                }
                 // Replacing a URL during a request invalidates even a queued result.
                 if w.job == Job::Preview && w.task.cancelled() {
                     self.note(Tone::Warn, "Получение сведений отменено.");
+                } else if w.job == Job::Setup && w.task.cancelled() {
+                    self.diagnostics = "Подготовка отменена. Проверку можно повторить.".into();
+                    self.note(Tone::Warn, self.diagnostics.clone());
                 } else {
                     match result {
                         Ok(outcome) => self.finish(ctx, outcome),
@@ -590,6 +615,7 @@ impl App {
                 }
             }
             Outcome::Added(imported) => {
+                self.files.invalidate_scan();
                 self.saved[0] = Some(self.folders[0].join(&imported.file));
                 self.library = imported.summary;
                 self.csv_pending = !imported.csv_ok;
@@ -598,13 +624,31 @@ impl App {
                 if kbps > 0 {
                     quality.push_str(&format!(" · {kbps} kbps"));
                 }
-                self.note(
-                    Tone::Good,
-                    format!("Добавлено · {}  ({quality})", imported.file),
-                );
+                let message = format!("Добавлено · {}  ({quality})", imported.file);
+                if imported.csv_ok {
+                    self.note(Tone::Good, message);
+                } else {
+                    self.note(
+                        Tone::Warn,
+                        format!(
+                            "{message}. Не удалось обновить tracks.csv. Повторите экспорт CSV."
+                        ),
+                    );
+                }
                 self.form.added_file = Some(imported.file);
             }
-            Outcome::Video(VideoResult::Saved { path, message }) => {
+            Outcome::Exported => {
+                self.files.invalidate_scan();
+                self.csv_pending = false;
+                self.library.csv_pending = false;
+                self.note(Tone::Good, "Таблица tracks.csv обновлена.");
+            }
+            Outcome::Video(VideoResult::Saved {
+                path,
+                message,
+                size,
+            }) => {
+                self.form.actual_bytes = Some(size);
                 self.saved[1] = Some(path);
                 self.scan();
                 self.note(Tone::Good, message);
@@ -627,7 +671,11 @@ fn window_size(video: bool, advanced: bool) -> egui::Vec2 {
     }
 }
 
-pub fn launch(settings: Settings, dir: Option<PathBuf>) -> Result<()> {
+pub fn launch(
+    settings: Settings,
+    dir: Option<PathBuf>,
+    startup: Option<runtime::GuiStartup>,
+) -> Result<()> {
     let size = window_size(settings.video(), false);
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("logo.png"))?;
     let options = eframe::NativeOptions {
@@ -642,7 +690,12 @@ pub fn launch(settings: Settings, dir: Option<PathBuf>) -> Result<()> {
     eframe::run_native(
         "YTFetch",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, settings, dir, false)))),
+        Box::new(move |cc| {
+            // Delay setup and settings writes until the native renderer answers.
+            let mut app = App::new(&cc.egui_ctx, settings, dir, startup.is_some());
+            app.startup = startup;
+            Ok(Box::new(app))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("Ошибка запуска окна YTFetch. {e}"))
 }
@@ -688,5 +741,32 @@ pub fn smoke_test() -> Result<()> {
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.draw(ctx);
+        if let Some(startup) = self.startup.take() {
+            // Glow queues the framebuffer readback after painting. The event
+            // reaches us on a subsequent frame, after swap_buffers returned.
+            let painted = ctx.input(|i| {
+                i.events.iter().find_map(|event| match event {
+                    egui::Event::Screenshot {
+                        viewport_id: egui::ViewportId::ROOT,
+                        image,
+                        ..
+                    } => Some(image.pixels.windows(2).any(|p| p[0] != p[1])),
+                    _ => None,
+                })
+            });
+            match painted {
+                None => {
+                    self.startup = Some(startup);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+                    ctx.request_repaint();
+                }
+                Some(true) if startup.ready() => {
+                    self.smoke = false;
+                    self.scan();
+                    self.prepare(Setup::Start);
+                }
+                _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+        }
     }
 }

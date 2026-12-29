@@ -100,7 +100,7 @@ impl Settings {
             if let Some(dir) = override_dir {
                 return dir.to_owned();
             }
-            if self.remember_dir && !saved.is_empty() && Path::new(saved).is_dir() {
+            if self.remember_dir && !saved.is_empty() {
                 saved.into()
             } else {
                 crate::root()
@@ -121,7 +121,7 @@ impl Settings {
         } else {
             (&mut self.last_dir, &mut self.recent)
         };
-        recent.retain(|d| *d != dir && Path::new(d).is_dir());
+        recent.retain(|d| *d != dir);
         if self.remember_dir {
             *last = dir.clone();
         }

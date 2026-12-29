@@ -1,6 +1,7 @@
 //! YouTube video format selection, safe file naming and lossless remuxing.
 mod download;
 mod names;
+mod timing;
 pub use download::{VideoResult, download_video};
 pub use names::{format_video_count, resolve_video_filename, video_folder_summary};
 
@@ -120,10 +121,77 @@ fn dimensions(f: &V) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
-fn stream_size(f: &V) -> Option<u64> {
-    ["filesize", "filesize_approx"]
-        .into_iter()
-        .find_map(|key| f[key].as_f64().filter(|&n| n > 0.0).map(|n| n as u64))
+fn positive(value: &V) -> Option<f64> {
+    value.as_f64().filter(|n| n.is_finite() && *n > 0.0)
+}
+
+fn bytes(n: f64) -> Option<u64> {
+    // u64::MAX rounds up to 2^64 as f64. Reject saturating casts.
+    (1.0..u64::MAX as f64)
+        .contains(&n)
+        .then(|| n.round() as u64)
+}
+
+fn reported_size(f: &V) -> Option<u64> {
+    for key in ["filesize", "filesize_approx"] {
+        let value = &f[key];
+        if let Some(size) = value
+            .as_u64()
+            .filter(|&n| n > 0)
+            .or_else(|| bytes(positive(value)?))
+        {
+            return Some(size);
+        }
+    }
+    None
+}
+
+// HLS BANDWIDTH may cover the whole variant, including its audio group.
+// yt-dlp can copy it into both tbr and vbr for a video-only playlist. Use
+// a matching direct rendition as a size reference, never as a replacement.
+fn hls_video_size(f: &V, variants: &[&V]) -> Option<u64> {
+    let fps = positive(&f["fps"])?;
+    let mut sizes = variants
+        .iter()
+        .copied()
+        .filter(|other| {
+            matches!(
+                text(&other["protocol"]),
+                "https" | "http" | "http_dash_segments"
+            ) && !has_audio(other)
+                && dimensions(other) == dimensions(f)
+                && positive(&other["fps"]) == Some(fps)
+                && text(&other["vcodec"]).eq_ignore_ascii_case(text(&f["vcodec"]))
+                && hdr(other) == hdr(f)
+                && other["quality"].as_f64() == f["quality"].as_f64()
+                && other["source_preference"].as_f64() == f["source_preference"].as_f64()
+        })
+        .filter_map(reported_size);
+    let size = sizes.next()?;
+    sizes.all(|n| n == size).then_some(size)
+}
+
+fn stream_size(f: &V, duration: Option<f64>, variants: &[&V]) -> Option<u64> {
+    if let Some(size) = reported_size(f) {
+        return Some(size);
+    }
+    if matches!(text(&f["protocol"]), "m3u8" | "m3u8_native")
+        && !has_audio(f)
+        && positive(&f["vbr"]).is_none_or(|vbr| Some(vbr) == positive(&f["tbr"]))
+    {
+        return hls_video_size(f, variants);
+    }
+    let seconds = positive(&f["duration"]).or(duration)?;
+    let estimate = |kbps: f64| bytes(kbps * (1000.0 / 8.0) * seconds);
+    let rate = |key: &str| positive(&f[key]).and_then(estimate);
+    // yt-dlp reports decimal kbit/s. A muxed tbr already includes audio.
+    if matches!(text(&f["vcodec"]), "" | "none") {
+        rate("abr").or_else(|| rate("tbr"))
+    } else if has_audio(f) {
+        rate("tbr").or_else(|| estimate(positive(&f["vbr"])? + positive(&f["abr"])?))
+    } else {
+        rate("vbr").or_else(|| rate("tbr"))
+    }
 }
 
 fn has_audio(f: &V) -> bool {
@@ -135,6 +203,7 @@ fn select_stream(
     container: &'static str,
     separate: Option<&V>,
     any_audio: bool,
+    duration: Option<f64>,
 ) -> Option<StreamCandidate> {
     let mut best = None;
     for &f in variants {
@@ -170,8 +239,8 @@ fn select_stream(
             continue;
         }
         let extra = if muxed { None } else { separate };
-        let approx_bytes = stream_size(f).and_then(|v| match extra {
-            Some(a) => v.checked_add(stream_size(a)?),
+        let approx_bytes = stream_size(f, duration, variants).and_then(|v| match extra {
+            Some(a) => v.checked_add(stream_size(a, duration, &[])?),
             None => Some(v),
         });
         let (width, height) = dimensions(f)?;
@@ -195,6 +264,7 @@ fn select_stream(
 }
 
 pub fn analyze_formats(meta: &V) -> VideoCatalog {
+    let duration = positive(&meta["duration"]);
     let formats = &meta["formats"];
     let mkv_audio = media::choose(formats, false).ok();
     let mp4_audio = media::choose(formats, true).ok();
@@ -230,8 +300,8 @@ pub fn analyze_formats(meta: &V) -> VideoCatalog {
     let tiers = grouped
         .into_iter()
         .filter_map(|(short_side, variants)| {
-            let mkv = select_stream(&variants, FORMAT_MKV, mkv_audio, any_audio)?;
-            let mp4 = select_stream(&variants, FORMAT_MP4, mp4_audio, any_audio);
+            let mkv = select_stream(&variants, FORMAT_MKV, mkv_audio, any_audio, duration)?;
+            let mp4 = select_stream(&variants, FORMAT_MP4, mp4_audio, any_audio, duration);
             Some(QualityTier {
                 short_side,
                 mp4,
@@ -298,17 +368,18 @@ pub fn quality_options(catalog: Option<&VideoCatalog>, format: &str) -> Vec<(Str
 
 fn format_size(bytes: u64) -> String {
     let mb = bytes as f64 / (1024.0 * 1024.0);
-    if mb >= 1024.0 {
-        format!("≈ {:.1} ГБ", mb / 1024.0).replace('.', ",")
+    let (value, unit) = if mb >= 1024.0 {
+        (mb / 1024.0, "ГБ")
     } else if mb >= 1.0 {
-        format!("≈ {mb:.0} МБ")
+        (mb, "МБ")
     } else {
-        format!("≈ {:.0} КБ", (bytes as f64 / 1024.0).max(1.0))
-    }
+        ((bytes as f64 / 1024.0).max(0.1), "КБ")
+    };
+    format!("{value:.1} {unit}").replace('.', ",")
 }
 
 impl StreamCandidate {
-    fn summary(&self, size: Option<u64>) -> String {
+    pub fn summary(&self, actual: Option<u64>) -> String {
         let mut parts = vec![
             self.container.to_ascii_uppercase(),
             format!("{} × {}", self.width, self.height),
@@ -322,9 +393,11 @@ impl StreamCandidate {
         if self.acodec.is_none() {
             parts.push("Без звука".into());
         }
-        if let Some(bytes) = size.filter(|&n| n > 0) {
-            parts.push(format_size(bytes));
-        }
+        parts.push(match (actual, self.approx_bytes) {
+            (Some(size), _) => format_size(size),
+            (_, Some(size)) => format!("≈ {}", format_size(size)),
+            _ => "Размер неизвестен".into(),
+        });
         parts.join(" · ")
     }
 }
@@ -349,11 +422,17 @@ pub fn resolve_selection(
             .and_then(|n| n.parse::<u32>().ok())
             .and_then(|n| tiers.iter().find(|t| t.short_side == n))
     };
+    let missing = quality.strip_prefix("tier:").filter(|_| explicit.is_none());
     let mut notice = None;
     let target = if let Some(tier) = explicit {
         tier
     } else if let Some(capped) = tiers.iter().rfind(|t| t.short_side <= 1080) {
-        if highest.short_side < 1080 {
+        if let Some(saved) = missing {
+            notice = Some(format!(
+                "Сохранённое качество {saved}p недоступно. Временно выбрано {}.",
+                capped.label(format, false)
+            ));
+        } else if highest.short_side < 1080 {
             notice = Some(format!(
                 "Для этого ролика доступно максимум {}.",
                 capped.label(format, false)
@@ -368,8 +447,13 @@ pub fn resolve_selection(
         }
         choices.push(min.choice(FORMAT_MKV, false));
         let label = min.label(format, false);
+        let prefix = missing
+            .map(|n| format!("Сохранённое качество {n}p недоступно. "))
+            .unwrap_or_default();
         return Some(Resolution::Conflict(ResolutionConflict {
-            message: format!("У ролика нет вариантов до 1080p. Минимальный доступный: {label}."),
+            message: format!(
+                "{prefix}У ролика нет вариантов до 1080p. Минимальный доступный: {label}."
+            ),
             choices,
         }));
     };
@@ -391,7 +475,11 @@ pub fn resolve_selection(
         };
         choices.push(target.choice(FORMAT_MKV, quality == QUALITY_MAX));
         return Some(Resolution::Conflict(ResolutionConflict {
-            message,
+            message: if missing.is_some() {
+                format!("{} {message}", notice.unwrap_or_default())
+            } else {
+                message
+            },
             choices,
         }));
     };
@@ -402,7 +490,7 @@ pub fn resolve_selection(
     };
     Some(Resolution::Plan(VideoPlan {
         candidate: selected.clone(),
-        summary_line: selected.summary(selected.approx_bytes),
+        summary_line: selected.summary(None),
         tier_tag,
         notice,
     }))

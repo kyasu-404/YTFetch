@@ -25,31 +25,24 @@ jobs:
       - name: Check release version
         if: startsWith(github.ref, 'refs/tags/')
         run: |
-          $project = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
-          $expected = "v$($project.packages[0].version)"
-          if ($env:GITHUB_REF_NAME -ne $expected) { throw "Expected $expected" }
+          $project = cargo metadata --format-version 1 --locked | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo.lock is out of sync' }
+          $crate = $project.packages | Where-Object { $_.id -eq $project.resolve.root }
+          $expected = "v$($crate.version)"
+          if ($expected -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' -or
+              $env:GITHUB_REF_NAME -cne $expected) { throw "Expected stable tag matching $expected" }
       - name: Check Rust sources
         run: |
           cargo fmt --all -- --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked --all-targets -- -D warnings
-      - name: Test standalone installation and prepare FFmpeg
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+      - name: Prepare tools for synthetic media tests
         run: |
-          cargo build --release --locked
+          choco install ffmpeg --no-progress -y
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $exe = Resolve-Path '.\target\release\YTFetch.exe'
-          $p = Start-Process -FilePath $exe.Path -ArgumentList '--diagnose','--mode','local' -Wait -PassThru -WindowStyle Hidden
-          if ($p.ExitCode -ne 0) {
-            Get-Content target/release/data/last-error.txt -ErrorAction SilentlyContinue
-            throw 'Standalone test failed'
-          }
-          $tools = Get-Content -Raw target/release/data/installed.json | ConvertFrom-Json
-          $ffmpeg = Resolve-Path (Join-Path 'target/release/data' $tools.ffmpeg.path)
-          $ffmpeg.Path | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - name: Test and package
-        run: ./build.ps1
+          cargo fetch --locked
+      - name: Offline synthetic media tests, build and smoke test
+        run: ./build.ps1 -SkipInstall
       - uses: actions/upload-artifact@v7
         with:
           name: YTFetch-windows-x64
@@ -57,9 +50,29 @@ jobs:
             dist/YTFetch.exe
             dist/YTFetch.exe.sha256
           if-no-files-found: error
+  standalone:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: YTFetch-windows-x64
+          path: portable
+      - name: Online installation in a clean portable directory
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if (Test-Path portable/data) { throw 'Expected a clean installation' }
+          $exe = Resolve-Path portable/YTFetch.exe
+          $p = Start-Process -FilePath $exe.Path -ArgumentList '--diagnose','--mode','local' -Wait -PassThru -WindowStyle Hidden
+          if ($p.ExitCode -ne 0) {
+            Get-Content portable/data/last-error.txt -ErrorAction SilentlyContinue
+            throw 'Standalone test failed'
+          }
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, standalone]
     runs-on: windows-latest
     permissions:
       contents: write

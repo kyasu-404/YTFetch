@@ -176,6 +176,7 @@ impl App {
         if self.dialog.is_some() {
             self.options(ctx);
         }
+        self.fonts.observe(ctx);
     }
 
     fn header(&mut self, ui: &mut Ui) {
@@ -186,21 +187,18 @@ impl App {
                 Some(Job::Setup) => ("Подготовка", Tone::Normal),
                 Some(Job::Restart) => ("Обновление…", Tone::Normal),
                 Some(Job::Preview) => ("Получаю сведения…", Tone::Normal),
-                Some(Job::Audio | Job::Video) => ("В работе", Tone::Normal),
+                Some(Job::Audio | Job::Video | Job::Export) => ("В работе", Tone::Normal),
                 None if self.runtime.is_some() => ("Готово", Tone::Good),
                 None => ("Нужна проверка", Tone::Warn),
             };
             badge(ui, label, tone);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("⚙  Настройки").clicked() {
+                let settings = ui.button("⚙  Настройки");
+                if settings.clicked() {
                     self.dialog = Some(options::Dialog::new(&self.settings));
                 }
                 let dark = ui.visuals().dark_mode;
-                if ui
-                    .button(RichText::new(if dark { "☀" } else { "🌙" }).size(18.))
-                    .on_hover_text("Переключить тему")
-                    .clicked()
-                {
+                if theme_button(ui, settings.rect.height()).clicked() {
                     self.settings.theme = if dark { "light" } else { "dark" }.into();
                     self.settings.dark = !dark;
                     self.save();
@@ -214,13 +212,17 @@ impl App {
         ui.horizontal(|ui| {
             ui.strong("Папка сохранения");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.settings.video() {
+                if let Some(error) = &self.files.error {
+                    ui.colored_label(color(ui, Tone::Warn), "Папка или журнал недоступны")
+                        .on_hover_text(error);
+                } else if self.settings.video() {
                     ui.weak(video::format_video_count(self.videos.1));
-                } else if self.csv_pending {
-                    ui.colored_label(
-                        color(ui, Tone::Warn),
-                        "Закройте tracks.csv для обновления таблицы.",
-                    );
+                } else if self.csv_pending
+                    && ui
+                        .add_enabled(!self.busy(), Button::new("Повторить экспорт CSV"))
+                        .clicked()
+                {
+                    self.export_csv();
                 }
             });
         });
@@ -242,7 +244,7 @@ impl App {
                                 .settings
                                 .recent_dirs()
                                 .iter()
-                                .filter(|n| n.as_str() != path && Path::new(n).is_dir())
+                                .filter(|n| n.as_str() != path)
                                 .take(4)
                             {
                                 if ui
@@ -257,11 +259,11 @@ impl App {
                         .response
                         .on_hover_text(&path);
                 });
-                if ui.button("Выбрать…").clicked() {
-                    selected = rfd::FileDialog::new()
-                        .set_title("Папка сохранения")
-                        .set_directory(self.folder())
-                        .pick_folder();
+                if ui
+                    .add_enabled(!self.files.picking(), Button::new("Выбрать…"))
+                    .clicked()
+                {
+                    self.pick_folder();
                 }
                 if ui
                     .button("Сбросить")
@@ -358,7 +360,11 @@ impl App {
             format!("Видео YouTube · {}", f.vid)
         };
         let (file, warn) = if video {
-            if let Some(Resolution::Plan(plan)) = f.resolve(&self.settings) {
+            if f.actual_bytes.is_some()
+                && let Some(file) = self.saved[1].as_deref().and_then(Path::file_name)
+            {
+                (file.to_string_lossy().into_owned(), None)
+            } else if let Some(Resolution::Plan(plan)) = f.resolve(&self.settings) {
                 let (name, suffix) = video::resolve_video_filename(
                     title,
                     &f.vid,
@@ -568,11 +574,13 @@ impl App {
                 });
         });
         if let Some(q) = chosen {
+            self.form.actual_bytes = None;
             self.settings.video_quality = q;
             self.form.quality = None;
             self.save();
         }
         if let Some(f) = format {
+            self.form.actual_bytes = None;
             self.settings.video_format = f;
             self.form.format = None;
             self.save();
@@ -593,7 +601,10 @@ impl App {
                 if let Some(notice) = plan.notice {
                     ui.colored_label(warning, notice);
                 }
-                ui.strong(plan.summary_line);
+                let summary = ui.strong(plan.summary_line);
+                if let Some(bytes) = self.form.actual_bytes {
+                    summary.on_hover_text(format!("Размер сохранённого файла: {bytes} байт"));
+                }
             }
             None if self.form.snapshot.is_some() => {
                 ui.colored_label(
@@ -657,28 +668,6 @@ impl App {
             matches!(self.form.resolve(&self.settings), Some(Resolution::Plan(_))),
         )
     }
-    fn open(&mut self, file: bool) {
-        let saved = self.saved[self.index()]
-            .as_deref()
-            .filter(|p| file && p.is_file());
-        if let Some(path) = saved {
-            if self.settings.video() {
-                if open_default(path) {
-                    return;
-                }
-            } else if std::process::Command::new("explorer.exe")
-                .arg("/select,")
-                .arg(path)
-                .spawn()
-                .is_ok()
-            {
-                return;
-            }
-        }
-        if !open_default(self.folder()) {
-            self.note(Tone::Error, "Папка недоступна.");
-        }
-    }
     fn footer(&mut self, ui: &mut Ui) {
         let determinate = matches!(self.job(), Some(Job::Audio | Job::Video));
         let progress = if determinate {
@@ -719,9 +708,7 @@ impl App {
             if ui.button("Открыть папку").clicked() {
                 self.open(false);
             }
-            let has_file = self.saved[self.index()]
-                .as_ref()
-                .is_some_and(|p| p.is_file());
+            let has_file = self.saved[self.index()].is_some();
             let text = if self.settings.video() {
                 "Открыть файл"
             } else {
@@ -747,27 +734,5 @@ impl App {
                 }
             });
         });
-    }
-}
-
-fn open_default(path: &Path) -> bool {
-    use std::{
-        os::windows::ffi::OsStrExt,
-        ptr::{null, null_mut},
-    };
-    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: the UTF-16 path is NUL-terminated and remains alive throughout
-    // the call. Windows chooses the user's default handler for the file.
-    unsafe {
-        ShellExecuteW(
-            null_mut(),
-            null(),
-            wide.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        ) as isize
-            > 32
     }
 }

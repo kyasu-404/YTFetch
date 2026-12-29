@@ -28,6 +28,8 @@ pub fn command(path: &Path) -> Command {
         }
     }
     cmd.creation_flags(CREATE_NO_WINDOW)
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
         .stdin(Stdio::null())
         .env("DENO_DIR", data().join("cache/deno"))
         .env("DENO_NO_UPDATE_CHECK", "1")
@@ -194,6 +196,14 @@ fn checked<T: Send>(
     progress: Option<&(dyn Fn(&str) + Sync)>,
 ) -> Result<T> {
     let (status, output, stderr) = capture(cmd, seconds, task, reader, progress)?;
+    // ffprobe can return success after reporting a corrupt packet at -v error.
+    let probe_error = Path::new(cmd.get_program())
+        .file_stem()
+        .is_some_and(|s| s.eq_ignore_ascii_case("ffprobe"))
+        && !stderr.is_empty();
+    if probe_error {
+        bail!("FFprobe сообщил об ошибке чтения медиафайла.");
+    }
     if !status.success() {
         // Never show raw tool errors containing stream URLs or credentials.
         let error = String::from_utf8_lossy(&stderr).to_lowercase();

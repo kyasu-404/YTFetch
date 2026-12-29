@@ -12,8 +12,15 @@ use std::{
 
 #[derive(Debug)]
 pub enum VideoResult {
-    Saved { path: PathBuf, message: String },
-    Refresh { snapshot: Snapshot, message: String },
+    Saved {
+        path: PathBuf,
+        message: String,
+        size: u64,
+    },
+    Refresh {
+        snapshot: Snapshot,
+        message: String,
+    },
 }
 
 pub fn download_video(
@@ -93,6 +100,7 @@ impl Job<'_> {
                     .into(),
                 });
             }
+            self.task.updates.lock().unwrap().refreshed = Some(Snapshot::new(fresh.clone()));
             &fresh
         };
         let parent = self.data.join("cache/video").join(self.vid);
@@ -161,7 +169,8 @@ impl Job<'_> {
         task.status("Проверка видео…");
         task.progress(92);
         let probe = media::info(self.rt, &staged, task)?;
-        verify(&probe, candidate, meta["duration"].as_f64())?;
+        verify(&probe, candidate)?;
+        super::timing::check(self.rt, &staged, &probe, meta, candidate, task)?;
         let size = staged.metadata()?.len();
         let checksum = media::digest(&staged, task)?;
         task.status("Сохранение файла…");
@@ -186,6 +195,7 @@ impl Job<'_> {
         let details = candidate.summary(Some(size));
         Ok(VideoResult::Saved {
             path,
+            size,
             message: format!("Сохранено · {file}  ({details})"),
         })
     }
@@ -209,6 +219,7 @@ fn download_stream(
             "--continue",
             "--part",
             "--no-overwrites",
+            "--abort-on-unavailable-fragments",
             "--fixup",
             "never",
             "-f",
@@ -268,7 +279,7 @@ fn mux(
     Ok(())
 }
 
-fn verify(probe: &V, candidate: &StreamCandidate, duration: Option<f64>) -> Result<()> {
+fn verify(probe: &V, candidate: &StreamCandidate) -> Result<()> {
     let streams = probe["streams"].as_array().into_iter().flatten();
     let mut videos = streams.clone().filter(|s| {
         s["codec_type"] == "video"
@@ -300,19 +311,6 @@ fn verify(probe: &V, candidate: &StreamCandidate, duration: Option<f64>) -> Resu
             "Разрешение итогового видео не соответствует выбранному потоку."
         );
     }
-    let actual = [&probe["format"]["duration"], &video["duration"]]
-        .into_iter()
-        .find_map(|v| {
-            v.as_f64()
-                .or_else(|| text(v).parse::<f64>().ok())
-                .filter(|&n| n > 0.0)
-        });
-    if let (Some(actual), Some(expected)) = (actual, duration.filter(|&n| n > 0.0)) {
-        ensure!(
-            (actual - expected).abs() <= (expected * 0.02).max(3.0),
-            "Длительность итогового видео не совпадает с роликом."
-        );
-    }
     Ok(())
 }
 
@@ -342,15 +340,14 @@ mod tests {
     }
 
     #[test]
-    fn verify_checks_stream_counts_codecs_dimensions_and_duration() {
+    fn verify_checks_stream_counts_codecs_and_dimensions() {
         let candidate = plan(&sample(), "mp4").candidate;
         let good = json!({"format":{"duration":"10.0"},"streams":[
             {"codec_type":"video","codec_name":"h264","width":320,"height":240},
             {"codec_type":"audio","codec_name":"aac"},
             {"codec_type":"video","disposition":{"attached_pic":1}}
         ]});
-        assert!(verify(&good, &candidate, Some(11.0)).is_ok());
-        assert!(verify(&good, &candidate, Some(15.0)).is_err());
+        assert!(verify(&good, &candidate).is_ok());
         for (index, key, value) in [
             (0, "codec_name", json!("av1")),
             (0, "width", json!(480)),
@@ -360,7 +357,7 @@ mod tests {
         ] {
             let mut probe = good.clone();
             probe["streams"][index][key] = value;
-            assert!(verify(&probe, &candidate, None).is_err(), "{probe}");
+            assert!(verify(&probe, &candidate).is_err(), "{probe}");
         }
     }
 
@@ -442,6 +439,7 @@ mod tests {
             (2, 63),
             &Task::default(),
             &|args, _| {
+                assert!(args.contains(&"--abort-on-unavailable-fragments"));
                 fs::write(output_path(args, "mp4.part"), b"partial")?;
                 fs::write(output_path(args, "mp4.ytdl"), b"fragment info")?;
                 fs::write(output_path(args, "mp4"), [])?;
@@ -493,6 +491,77 @@ mod tests {
             rt.paths.insert(name.into(), exe);
         }
         Some(rt)
+    }
+
+    #[test]
+    fn full_container_with_short_audio_or_video_is_never_published() -> Result<()> {
+        let Some(rt) = tools() else {
+            return Ok(());
+        };
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut meta = sample();
+        meta["duration"] = json!(5);
+        let snap = Snapshot::new(meta);
+        for (fmt, short_video, codec, ext) in [
+            ("mp4", false, "aac", "m4a"),
+            ("mkv", true, "libopus", "opus"),
+        ] {
+            let task = Task::default();
+            let plan = plan(&snap.meta, fmt);
+            let job = Job {
+                rt: &rt,
+                task: &task,
+                vid: VID,
+                plan: &plan,
+                target: root,
+                data: root,
+            };
+            let result = job.run(
+                Some(&snap),
+                ("max", fmt),
+                || unreachable!(),
+                |args, range| {
+                    let video = range.0 == 2;
+                    let duration = if video == short_video { 1 } else { 5 };
+                    let (filter, encoder, suffix) = if video {
+                        (
+                            format!("color=c=red:s=320x240:r=24:d={duration}"),
+                            "libx264",
+                            "mp4",
+                        )
+                    } else {
+                        (
+                            format!("sine=frequency=440:duration={duration}"),
+                            codec,
+                            ext,
+                        )
+                    };
+                    media::ff(
+                        &rt,
+                        &[
+                            "-f",
+                            "lavfi",
+                            "-i",
+                            &filter,
+                            "-c",
+                            encoder,
+                            "-n",
+                            output_path(args, suffix).to_str().unwrap(),
+                        ],
+                        &task,
+                    )?;
+                    Ok(())
+                },
+            );
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("Длительность дорожки"),
+                "{error}"
+            );
+            assert!(!root.join(format!("Demo Video.{fmt}")).exists());
+        }
+        Ok(())
     }
 
     #[test]
@@ -553,9 +622,18 @@ mod tests {
                     Ok(())
                 },
             )?;
-            let VideoResult::Saved { path, message } = saved else {
+            let VideoResult::Saved {
+                path,
+                message,
+                size,
+            } = saved
+            else {
                 panic!("expected saved file")
             };
+            assert_eq!(size, path.metadata()?.len());
+            assert!(!message.contains('≈'));
+            assert!(message.contains(&super::super::format_size(size)));
+            assert!(task.updates.lock().unwrap().refreshed.is_some());
             assert_eq!(path, dir.path().join(format!("{codec}.mp4")));
             assert!(message.starts_with(&format!("Сохранено · {codec}.mp4 ")));
             assert_eq!(message.lines().count(), 1);
@@ -653,9 +731,16 @@ mod tests {
                     Ok(())
                 },
             )?;
-            let VideoResult::Saved { path, message } = result else {
+            let VideoResult::Saved {
+                path,
+                message,
+                size,
+            } = result
+            else {
                 panic!("expected saved file")
             };
+            assert_eq!(size, path.metadata()?.len());
+            assert!(!message.contains('≈'));
             assert_eq!(path, root.join(expected));
             assert!(message.starts_with(&format!("Сохранено · {expected} ")));
             assert_eq!(message.lines().count(), 1);

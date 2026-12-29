@@ -26,6 +26,7 @@ use unicode_casefold::UnicodeCaseFold;
 pub struct Summary {
     pub stems: HashSet<String>,
     pub by_vid: HashMap<String, String>,
+    pub csv_pending: bool,
 }
 
 #[derive(Debug)]
@@ -58,6 +59,12 @@ struct Source {
 }
 
 type View = HashMap<String, [u64; 2]>;
+
+#[derive(Default)]
+struct Journal {
+    items: Vec<V>,
+    damaged: Option<Vec<u8>>,
+}
 
 fn folded(value: &str) -> String {
     value.case_fold().collect()
@@ -136,15 +143,55 @@ impl Library {
         Self { music, state }
     }
 
-    fn manifest(&self) -> Vec<V> {
-        let raw = fs::read(self.state.join("manifest.json")).unwrap_or_default();
-        let mut doc =
-            serde_json::from_slice::<V>(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw))
-                .unwrap_or_default();
-        match doc.get_mut("items").map(V::take) {
-            Some(V::Array(items)) => items,
-            _ => Vec::new(),
+    fn manifest(&self) -> Result<Option<Vec<V>>> {
+        let Some(Journal { items, damaged }) = self.read_manifest()? else {
+            return Ok(None);
+        };
+        ensure!(
+            damaged.is_none(),
+            "Журнал manifest.json повреждён. При добавлении трека будет создана резервная копия и проверена библиотека."
+        );
+        Ok(Some(items))
+    }
+
+    fn manifest_bytes(&self) -> Result<Option<Vec<u8>>> {
+        match fs::read(self.state.join("manifest.json")) {
+            Ok(raw) => Ok(Some(raw)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).context("Не удалось прочитать журнал manifest.json."),
         }
+    }
+
+    // Keep salvageable legacy entries even if some rows are malformed. Only
+    // the locked indexer may use them, preserving the original before writing.
+    fn read_manifest(&self) -> Result<Option<Journal>> {
+        let Some(raw) = self.manifest_bytes()? else {
+            return Ok(None);
+        };
+        let bytes = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+        let rows = serde_json::from_slice::<V>(bytes)
+            .ok()
+            .and_then(|mut doc| doc.get_mut("items").map(V::take));
+        if let Some(V::Array(mut items)) = rows {
+            let count = items.len();
+            items.retain(|row| !text(&row["file"]).is_empty());
+            let damaged = (items.len() != count).then_some(raw);
+            return Ok(Some(Journal { items, damaged }));
+        }
+        Ok(Some(Journal {
+            items: Vec::new(),
+            damaged: Some(raw),
+        }))
+    }
+
+    fn backup_manifest(&self, raw: &[u8]) -> Result<PathBuf> {
+        let mut backup = tempfile::Builder::new()
+            .prefix("manifest-corrupt-")
+            .suffix(".json")
+            .tempfile_in(&self.state)?;
+        backup.write_all(raw)?;
+        backup.as_file().sync_all()?;
+        Ok(backup.keep()?.1)
     }
 
     fn files(&self) -> Result<HashSet<String>> {
@@ -180,29 +227,62 @@ impl Library {
             .collect()
     }
 
-    pub fn folder_summary(&self) -> Summary {
-        let Ok(files) = self.files() else {
-            return Summary::default();
-        };
+    pub fn folder_summary(&self) -> Result<Summary> {
+        let files = self.files()?;
         let mut summary = Summary {
             stems: files.iter().map(|name| stem(name)).collect(),
             ..Summary::default()
         };
-        for row in self.manifest() {
+        let Some(rows) = self.manifest()? else {
+            return Ok(summary);
+        };
+        let modified = fs::metadata(self.state.join("manifest.json"))?.modified()?;
+        summary.csv_pending = self.state.join("tracks.csv.pending").exists()
+            || !fs::metadata(self.state.join("tracks.csv")).is_ok_and(|csv| {
+                csv.is_file() && csv.modified().is_ok_and(|time| time >= modified)
+            });
+        for row in rows {
             let id = text(&row["youtube_id"]);
             let name = text(&row["file"]);
             if !id.is_empty() && files.contains(name) {
                 summary.by_vid.insert(id.into(), name.into());
             }
         }
-        summary
+        Ok(summary)
     }
 
-    fn save(&self, rows: &[V]) -> Result<bool> {
+    fn save_manifest(&self, rows: &[V]) -> Result<()> {
+        ensure!(!rows.is_empty(), "Нельзя заменить журнал пустым.");
         write_json(
             &self.state.join("manifest.json"),
             &json!({"library":self.music,"items":rows}),
-        )?;
+        )
+    }
+
+    pub fn export_csv(&self) -> Result<()> {
+        let _lock = media::lock(&self.state)?;
+        let rows = self
+            .manifest()?
+            .context("Нет журнала manifest.json для экспорта.")?;
+        self.write_csv(&rows)
+            .context("Не удалось обновить tracks.csv. Повторите экспорт.")
+    }
+
+    fn write_csv(&self, rows: &[V]) -> Result<()> {
+        ensure!(!rows.is_empty(), "Нельзя заменить таблицу пустой.");
+        let result = self.render_csv(rows);
+        // A locked old CSV can be saved later by Excel, making it look newer
+        // than the journal even though the export still needs to be retried.
+        let pending = self.state.join("tracks.csv.pending");
+        if result.is_err() {
+            let _ = fs::File::create_new(pending);
+        } else {
+            let _ = fs::remove_file(pending);
+        }
+        result
+    }
+
+    fn render_csv(&self, rows: &[V]) -> Result<()> {
         let mut temp = tempfile::NamedTempFile::new_in(&self.state)?;
         temp.write_all(b"\xef\xbb\xbf")?;
         {
@@ -246,13 +326,13 @@ impl Library {
         let dest = self.state.join("tracks.csv");
         for retry in 0..=20 {
             match temp.persist(&dest) {
-                Ok(_) => return Ok(true),
+                Ok(_) => return Ok(()),
                 Err(e)
                     if e.error.kind() == ErrorKind::PermissionDenied
                         || e.error.raw_os_error() == Some(32) =>
                 {
                     if retry == 20 {
-                        return Ok(false);
+                        return Err(e.error.into());
                     }
                     temp = e.file;
                     std::thread::sleep(Duration::from_millis(50));
@@ -268,7 +348,10 @@ impl Library {
         fs::create_dir_all(&self.state)?;
         task.status("Проверка дубликатов…");
         let view = self.snapshot()?;
-        let old = self.manifest();
+        let Journal {
+            items: old,
+            damaged,
+        } = self.read_manifest()?.unwrap_or_default();
         let mut by_name = HashMap::new();
         let mut by_hash = HashMap::new();
         let mut by_pcm = HashMap::new();
@@ -343,7 +426,23 @@ impl Library {
             rows.push(row);
         }
         task.check()?;
-        self.save(&rows)?;
+        let changed = damaged.is_some() || rows != old;
+        if let Some(raw) = damaged {
+            ensure!(
+                view.is_empty() || rows.iter().any(|row| row["unreadable"] != true),
+                "Не удалось восстановить manifest.json по файлам. Оригинал сохранён."
+            );
+            let backup = self
+                .backup_manifest(&raw)
+                .context("Не удалось создать резервную копию manifest.json. Журнал не изменён.")?;
+            task.status(format!("Копия повреждённого журнала: {}", backup.display()));
+        }
+        if !rows.is_empty() && changed {
+            self.save_manifest(&rows)?;
+            if self.write_csv(&rows).is_err() {
+                task.status("Журнал обновлён. Повторите экспорт tracks.csv.");
+            }
+        }
         Ok((rows, view))
     }
 
@@ -416,20 +515,28 @@ impl Library {
             "Такое имя файла уже занято. Уточните название версии."
         );
         let cache = self.state.join("cache");
-        let source = fetch(rt, &vid, &cache, task)?;
-        let folder = source.audio.parent().context("Неверная папка кэша.")?;
+        // import.lock serializes YTFetch instances, but not a manual journal
+        // repair or a cloud sync during a long download.
+        let journal = self.manifest_bytes()?;
+        let mut source = fetch(rt, &vid, &cache, task)?;
+        let folder = source
+            .audio
+            .parent()
+            .context("Неверная папка кэша.")?
+            .to_owned();
         ensure!(
-            folder.canonicalize()?.starts_with(cache.canonicalize()?),
+            folder.canonicalize()?.starts_with(cache.canonicalize()?)
+                && source.cover.parent() == Some(folder.as_path()),
             "Неверная папка кэша."
         );
-        let stage = tempfile::tempdir_in(folder)?;
+        let stage = tempfile::tempdir_in(&folder)?;
         let track = Track {
             title: &title,
             artist: &artist,
             edits: &edits,
             ..input
         };
-        let (tmp, mut row) = pipeline::prepare(rt, &source, &track, stage.path(), task)?;
+        let (tmp, mut row) = pipeline::prepare(rt, &mut source, &track, stage.path(), task)?;
         task.check()?;
         task.status("Проверка совпадений по звуку…");
         for item in &rows {
@@ -450,6 +557,10 @@ impl Library {
             self.snapshot()? == view && !end.exists(),
             "Содержимое папки изменилось. Повторите добавление."
         );
+        ensure!(
+            self.manifest_bytes()? == journal,
+            "Журнал manifest.json изменился. Повторите добавление."
+        );
         task.status("Сохранение трека…");
         task.progress(95);
         row["file"] = json!(file);
@@ -467,15 +578,19 @@ impl Library {
         let codec = text(&row["codec"]).to_ascii_uppercase();
         let bitrate = row["bitrate"].as_u64().unwrap_or_default();
         rows.push(row);
-        let csv_ok = match self.save(&rows) {
-            Ok(ok) => ok,
-            Err(error) => {
-                if tmp.is_file() && digest(&end, &committed).is_ok_and(|hash| hash == checksum) {
-                    let _ = fs::remove_file(&end);
-                }
-                return Err(error);
+        if let Err(error) = self.save_manifest(&rows) {
+            if tmp.is_file() && digest(&end, &committed).is_ok_and(|hash| hash == checksum) {
+                let _ = fs::remove_file(&end);
             }
-        };
+            return Err(error);
+        }
+        // The track and journal are committed. A spreadsheet lock or any
+        // other export error must never roll back either of them.
+        let csv_ok = self.write_csv(&rows).is_ok();
+        summary.csv_pending = !csv_ok;
+        if !csv_ok {
+            task.status("Трек и журнал сохранены. Повторите экспорт tracks.csv.");
+        }
         drop(stage);
         if let Ok(root) = cache.canonicalize() {
             for path in [&source.audio, &source.cover] {
@@ -484,7 +599,7 @@ impl Library {
                 }
             }
             if folder.canonicalize().is_ok_and(|p| p.starts_with(&root)) {
-                for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+                for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
                     if entry
                         .file_name()
                         .to_string_lossy()
